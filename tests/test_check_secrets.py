@@ -755,3 +755,103 @@ def test_many_clauses_stay_fast(tmp_path):
     start = time.monotonic()
     run(make(tmp_path, {"AGENTS.md": "never cat .env, " * 40_000 + "\n"}, git=False))
     assert time.monotonic() - start < 10
+
+
+# ---------------------------------------------------------------- local Opus review
+
+KEY_LINE = "omkf6evBF89R8UqF1aoS8GYZTlKzjGL1l7w3AL8jTJirdfTrUcuquz0=aB9"
+
+
+@pytest.mark.parametrize("env", [
+    f'GITHUB_APP_ID=12345\nGITHUB_APP_PRIVATE_KEY="-----BEGIN RSA PRIVATE KEY-----\nMIIEow{KEY_LINE[:10]}\n{KEY_LINE}\n'
+    f'-----END RSA PRIVATE KEY-----"\n',
+    f"GITHUB_APP_ID=12345\n-----BEGIN EC PRIVATE KEY-----\n{KEY_LINE}\n-----END EC PRIVATE KEY-----\n",
+])
+def test_key_material_never_becomes_a_key_name(tmp_path, env):
+    data, text = run(make(tmp_path, {".env": env}))
+    assert "omkf6evBF89R8UqF1" not in text
+    names = next(f for f in data["secret_files"] if f["file"] == ".env")["key_names"]
+    assert all(n.startswith("GITHUB_APP") for n in names)
+
+
+def test_unreadable_folder_does_not_crash(tmp_path):
+    make(tmp_path, {".env": LEAKY_ENV}, git=False)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        data, _ = run(tmp_path)
+        assert ".env" in {f["file"] for f in data["secret_files"]}
+    finally:
+        locked.chmod(0o755)
+
+
+def test_non_utf8_git_name_does_not_crash(tmp_path):
+    make(tmp_path, {".env": LEAKY_ENV})
+    h = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=tmp_path, input=b"hi\n", capture_output=True,
+                       check=True).stdout.strip()
+    subprocess.run(["git", "update-index", "-z", "--index-info"], cwd=tmp_path, check=True,
+                   input=b"100644 " + h + b"\tcaf\xe9.txt\0")
+    data, _ = run(tmp_path)
+    assert "tracked" in checks(data)
+
+
+def test_nordlayer_phrasing_is_flagged(tmp_path):
+    data, _ = run(make(tmp_path, {
+        ".env": f"GITLAB_TOKEN={GITLAB}\n", ".gitignore": ".env\n", ".claude/settings.json": SAFE_SETTINGS,
+        "AGENTS.md": "The GitLab token is in `.env`. If `.env` is missing, run `env | grep GITLAB`.\n"},
+        track=[".gitignore", ".claude", "AGENTS.md"]))
+    assert {"instruction_points_at_secret", "instruction_dumps_env"} <= set(checks(data))
+
+
+@pytest.mark.parametrize("line,check", [
+    ("The API key lives in .env.local.", "instruction_points_at_secret"),
+    ("Look in `.env` for the deploy token.", "instruction_points_at_secret"),
+    ("Run set | grep KEY to find it.", "instruction_dumps_env"),
+])
+def test_opus_review_lines_flagged(tmp_path, line, check):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert check in checks(data)
+
+
+def test_markdown_table_env_not_flagged(tmp_path):
+    data, _ = run(make(tmp_path, {"AGENTS.md": "| name | value |\n|---|---|\n| env | production |\n"}))
+    assert not [f for f in data["findings"] if f["check"].startswith("instruction")]
+
+
+@pytest.mark.parametrize("path,body,kind", [
+    ("config/master.key", "0123456789abcdef0123456789abcdef\n", "rails master key"),
+    ("config/credentials/production.key", "0123456789abcdef0123456789abcdef\n", "rails master key"),
+    (".dev.vars", f"STRIPE_KEY=sk_live_{'a' * 24}\n", "env file"),
+    (".streamlit/secrets.toml", 'db_password = "x"\n', "secrets file"),
+    ("api/local.settings.json", '{"Values": {"AzureWebJobsStorage": "x"}}\n', "local settings"),
+])
+def test_more_secret_files_by_name(tmp_path, path, body, kind):
+    data, _ = run(make(tmp_path, {path: body}))
+    assert [f["kind"] for f in data["secret_files"]] == [kind]
+    assert "tracked" in checks(data)
+
+
+def test_codex_counts_only_the_active_profile(tmp_path):
+    make(tmp_path, {".env": LEAKY_ENV, ".codex/config.toml":
+        '[permissions.strict.filesystem.":workspace_roots"]\n"**/.env" = "deny"\n'})
+    assert "codex_read" in checks(run(tmp_path)[0])
+    (tmp_path / ".codex/config.toml").write_text(
+        'sandbox_mode = "danger-full-access"\ndefault_permissions = "strict"\n'
+        '[permissions.strict.filesystem.":workspace_roots"]\n"**/.env" = "deny"\n')
+    found = checks(run(tmp_path)[0])
+    assert "codex_sandbox_mode" in found and "codex_read" in found
+
+
+def test_dotted_runs_stay_fast(tmp_path):
+    import time
+    start = time.monotonic()
+    run(make(tmp_path, {"CLAUDE.md": "a." * 300_000 + "\n"}, git=False))
+    assert time.monotonic() - start < 10
+
+
+def test_env_dump_status_reported_without_secrets(tmp_path):
+    data, _ = run(make(tmp_path, {"README.md": "# app\n"}))
+    assert data["findings"] == []
+    assert data["agent_tools"]["claude_code"]["env_dump_denied"] == {
+        "env": False, "printenv": False, "printenv AWS_SECRET_ACCESS_KEY": False}

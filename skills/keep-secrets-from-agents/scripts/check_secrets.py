@@ -123,7 +123,7 @@ def walk(repo: Path):
         rel_root = Path(root).relative_to(repo)
         # Skip build and dependency folders, and copies of this skill (its own text mentions .env).
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d == SKILL_NAME and "skills" in rel_root.parts)
-                   and not (Path(root) / d / "pyvenv.cfg").exists()]
+                   and not os.path.exists(os.path.join(root, d, "pyvenv.cfg"))]  # never raises
         for f in files:
             yield (Path(root) / f).relative_to(repo)
 
@@ -220,7 +220,8 @@ GIT_TIMEOUTS: list[str] = []
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=180)
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=180,
+                              encoding="utf-8", errors="surrogateescape")  # file names need not be UTF-8
     except subprocess.TimeoutExpired:
         GIT_TIMEOUTS.append(next((a for a in args if not a.startswith("-") and "=" not in a), "git"))
         return None
@@ -262,13 +263,38 @@ def is_template(name: str) -> bool:
     return any(low.endswith("." + s) or low.endswith("_" + s) or low.endswith("-" + s) for s in TEMPLATE_SUFFIXES)
 
 
+def plausible_key(name: str) -> bool:
+    """A key name, not a line of key material: base64 lines can look like NAME=... too."""
+    if len(name) > 64:
+        return False
+    mixed = re.search(r"[a-z]", name) and re.search(r"[A-Z]", name) and re.search(r"\d", name)
+    return not (mixed and "_" not in name and len(name) >= 16)
+
+
 def parse_env(text: str) -> list[tuple[str, str]]:
-    out = []
+    out, open_quote, in_block = [], None, False
     for line in text.splitlines():
+        if open_quote:  # inside a multi-line quoted value: skip until the closing quote
+            if open_quote in line:
+                open_quote = None
+            continue
+        if in_block:  # inside an unquoted -----BEGIN ... -----END block
+            in_block = "-----END" not in line
+            continue
+        if "-----BEGIN" in line and "=" not in line.split("-----BEGIN")[0]:
+            in_block = "-----END" not in line
+            continue
         m = re.match(r"\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_.-]*)\s*[=:]\s*(.*)$", line)
         if not m or line.lstrip().startswith("#"):
             continue
         val = m.group(2).strip()
+        if val and val[0] in "'\"" and val.count(val[0]) == 1:
+            open_quote = val[0]  # the value continues on the next lines
+            val = val[1:]
+            if "-----BEGIN" in val:
+                val = "-----BEGIN PRIVATE KEY-----"  # classify the value, never keep key material
+        if not plausible_key(m.group(1)):
+            continue
         q = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?\s*$""", val)
         if q:  # a quoted value, perhaps followed by a comment: API_KEY="your_key_here" # paste it
             val = q.group(2)
@@ -291,7 +317,8 @@ def classify(rel: Path, text_of) -> dict | None:
     """Return what kind of secret file this is, or None if it isn't one."""
     name = rel.name
     low = name.lower()
-    if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
+    if low == ".env" or low.startswith(".env.") or low.endswith(".env") or low == ".dev.vars" \
+            or low.startswith(".dev.vars."):
         pairs = parse_env(text_of())
         secret_keys = [k for k, v in pairs if real_secret(k, v)]
         return {"kind": "env file", "template": is_template(name), "key_names": [k for k, _ in pairs],
@@ -303,6 +330,13 @@ def classify(rel: Path, text_of) -> dict | None:
                 "secret_keys": secret_keys} if secret_keys else None
     if low in SSH_KEYS:
         return {"kind": "ssh private key"}
+    if low == "master.key" or (low.endswith(".key") and rel.parent.name == "credentials"
+                               and "config" in rel.parts):
+        return {"kind": "rails master key"}
+    if low == "secrets.toml":
+        return {"kind": "secrets file"}
+    if low == "local.settings.json":
+        return {"kind": "local settings"}
     if low.endswith((".pem", ".key")):
         return {"kind": "private key"} if "PRIVATE KEY" in text_of()[:4096] else None
     if low.endswith((".p12", ".pfx", ".jks", ".keystore")):
@@ -506,11 +540,11 @@ def check_claude(repo: Path, files: list[dict], needed: bool) -> tuple[list, dic
                                "only .claude/settings.local.json denies this file, which protects only this "
                                "machine's user", "add the same rule to the shared .claude/settings.json",
                                tool="claude_code"))
+    for cmd in ENV_DUMPS:  # always reported in status; a finding only when there is something to protect
+        status["env_dump_denied"][cmd] = any(r in ("Bash", "Bash(*)") or
+                                             (re.fullmatch(r"Bash\((.*)\)", r) and bash_rule_matches(r[5:-1], cmd))
+                                             for r in rules)
     if needed:
-        for cmd in ENV_DUMPS:
-            ok = any(r in ("Bash", "Bash(*)") or
-                     (re.fullmatch(r"Bash\((.*)\)", r) and bash_rule_matches(r[5:-1], cmd)) for r in rules)
-            status["env_dump_denied"][cmd] = ok
         missing = [c for c, ok in status["env_dump_denied"].items() if not ok]
         if missing:
             out.append(finding("claude_env_dump", ".claude/settings.json", None,
@@ -525,7 +559,7 @@ def claude_pattern(f: dict) -> str:
     name = Path(f["file"]).name
     if f["kind"] == "env file":
         return ".env" if name == ".env" else ".env.*" if name.startswith(".env.") else "*.env" \
-            if name.endswith(".env") else name
+            if name.endswith(".env") else ".dev.vars*" if name.startswith(".dev.vars") else name
     for ext in (".pem", ".key", ".tfstate"):
         if name.endswith(ext):
             return "*" + ext
@@ -599,6 +633,12 @@ def codex_denies(cfg) -> list[str] | None:
     return out
 
 
+def codex_active(cfgs: list[dict]) -> tuple[str | None, bool]:
+    """The profile named by default_permissions (project config first), and whether sandbox_mode is set anywhere."""
+    name = next((c.get("default_permissions") for c in cfgs if isinstance(c.get("default_permissions"), str)), None)
+    return name, any("sandbox_mode" in c for c in cfgs)
+
+
 def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
     # SKILL.md suggests the user-level config, so read it as well as the project's.
     user_label = "$CODEX_HOME/config.toml" if os.environ.get("CODEX_HOME") else "~/.codex/config.toml"
@@ -607,28 +647,40 @@ def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
     status = {"project_config": configs[0][1].exists(), "user_config": configs[1][1].exists(), "read_denied": {}}
     if not envs:
         return [], status
-    out, denies = [], []
+    out, parsed = [], []
     for label, path in configs:
         if not path.exists():
             continue
         try:
-            found = codex_denies(tomllib.loads(read(path)))
+            cfg = tomllib.loads(read(path))
         except tomllib.TOMLDecodeError:
-            found = None
-        if found is None:
+            cfg = None
+        if cfg is None or codex_denies(cfg) is None:
             out.append(finding("codex_config_invalid", label, None, "Codex config is not valid TOML or its "
                                "`permissions` tables have an unexpected shape, so its deny rules could not be read",
                                "fix the file; profiles go under `[permissions.<name>.filesystem.\":workspace_roots\"]`",
                                tool="codex"))
         else:
-            denies += found
+            parsed.append(cfg)
+    active, sandbox_mode = codex_active(parsed)
+    status["active_profile"], status["sandbox_mode"] = active, sandbox_mode
+    denies = []
+    if active and not sandbox_mode:
+        for cfg in parsed:
+            prof = (cfg.get("permissions") or {}).get(active)
+            if isinstance(prof, dict):
+                denies += codex_denies({"permissions": {active: prof}}) or []
+    if sandbox_mode:
+        out.append(finding("codex_sandbox_mode", None, None, "`sandbox_mode` is set in a Codex config, so Codex uses "
+                           "it instead of permission profiles and no deny rule applies",
+                           "remove `sandbox_mode` and use a permission profile (see SKILL.md, Codex)", tool="codex"))
     for rel in envs:
         # Each env file must be covered by a deny glob; a rule for `.env.example` alone does not cover `.env`.
         ok = any(gi_match(k, rel, anchored=True) for k in denies)
         status["read_denied"][rel] = ok
         if not ok:
             have = [label for label, path in configs if path.exists()]
-            where = (f"no permission profile in {' or '.join(have)}" if have else
+            where = (f"no active permission profile (`default_permissions`) in {' or '.join(have)}" if have else
                      f"there is no .codex/config.toml or {user_label}, so no permission profile")
             out.append(finding("codex_read", rel, None, f"{where} denies this file to Codex's sandboxed commands",
                                f"add `\"**/{claude_pattern({'file': rel, 'kind': 'env file'})}\" = \"deny\"` "
@@ -645,11 +697,14 @@ def copilot_in_use(repo: Path) -> bool:
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md", "skill.md", "agent.md"}
 # Secret-file names as instructions write them: the same kinds classify() reports.
-SECRET_FILE_NAMES = (r"[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|client_secret[\w-]*\.json|"
-                     r"[\w-]*service[-_]account[\w-]*\.json|id_(?:rsa|dsa|ecdsa|ed25519|xmss)(?:_sk)?|"
-                     r"[\w-]+\.(?:pem|key|p12|pfx|jks|keystore|tfstate)|\.npmrc|\.pypirc|_?netrc|\.netrc|"
-                     r"\.git-credentials|\.aws/credentials")
-SECRET_REF = re.compile(rf"(?<![\w-])({SECRET_FILE_NAMES})(?![\w-])", re.I)
+# Dotted prefixes (prod.env, app.credentials.json, import.meta.env) come from the leading (?:[\w-]+\.)*, and
+# a match may start only where a dotted run starts, so a long a.a.a... line is scanned once, not once per dot.
+SECRET_FILE_NAMES = (r"(?:[\w-]+\.)*(?:[\w-]*\.env(?:\.[\w-]+)*|\.envrc|\.dev\.vars(?:\.[\w-]+)?|credentials\.json|"
+                     r"client_secret[\w-]*\.json|[\w-]*service[-_]account[\w-]*\.json|"
+                     r"id_(?:rsa|dsa|ecdsa|ed25519|xmss)(?:_sk)?|[\w-]+\.(?:pem|key|p12|pfx|jks|keystore|tfstate)|"
+                     r"secrets\.toml|local\.settings\.json|\.npmrc|\.pypirc|_?netrc|\.netrc|\.git-credentials|"
+                     r"\.aws/credentials)")
+SECRET_REF = re.compile(rf"(?<![\w.-])({SECRET_FILE_NAMES})(?![\w-])", re.I)
 # In prose, `process.env` / `process.env.TOKEN` / `import.meta.env.KEY` is the JavaScript object, not a file.
 # Only references are excused; a command on it (`cat process.env`) is still flagged.
 NOT_FILES = re.compile(r"^(process|import\.meta|meta)\.env(\.[A-Za-z_]\w*)?$", re.I)
@@ -663,7 +718,8 @@ def code_ref(line: str, r: re.Match) -> bool:
     low = name.lower()
     return low.startswith(("process", "import.meta")) or line[:r.start()].lower().endswith("import.")
 USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|source|cat|print|echo|show|take|"
-                      r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
+                      r"grab|get|fetch|pull|look up|find|copy the|paste|from|(?:is|are|lives?|stored|kept|found|"
+                      r"located|saved)\s+in|look\s+in|check)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
                          r"api[ _-]?key|pat)\b", re.I)
 _SECRET_FILE = rf"(?P<file>{SECRET_FILE_NAMES})(?![\w-])"
@@ -698,6 +754,8 @@ COMMAND_ON_SECRET = re.compile(
 ENV_DUMP = re.compile(
     r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(?P<b>env|printenv)\s*$|"
     r"\b(?P<c>printenv)\b|"
+    # the environment piped to a filter: `env | grep TOKEN`, run set | grep KEY.
+    r"(?:`\s*|^\s*(?:\$\s*)?|\b(?:run|execute)\s+|[;&]\s*)(?P<g>env|set|export(?:\s+-p)?)\s*\||"
     # "run env and look for the token": env as a command in prose.
     r"\b(?:run|execute|type|call)\s+(?P<f>env)\b(?=\s*(?:$|[.,;:!?)]|(?:and|then|to|or|first|again|if)\b))|"
     # "print the (shell) environment (variables)": environment as the whole object, not "environment name".
@@ -778,6 +836,8 @@ def dump_label(m: re.Match) -> str:
         return f"{m.group('d').lower()} ... environment"
     if m.group("f"):
         return "env"
+    if m.group("g"):
+        return re.sub(r"\s+", " ", m.group("g").lower()) + " | ..."
     # Only the command word: never the argument after it (`printenv <anything>`).
     return re.sub(r"\s+", " ", (m.group("a") or m.group("b") or m.group("c")).strip()).split(" ")[0] \
         if not (m.group("a") or "").lower().startswith("export") else "export -p"
