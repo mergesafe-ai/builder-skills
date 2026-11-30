@@ -52,19 +52,33 @@ TOKEN_SHAPES = [
     ("Stripe key", r"\b[rs]k_live_[0-9A-Za-z]{16,}"),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ("password in URL", r"[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
+    # The lookbehind starts the scheme only at the start of a run, so a long run without :// is scanned once.
+    ("password in URL", r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?:{p})" for _, p in TOKEN_SHAPES))
 LONG_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{24,}")
 
-SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PASS\b|_PASS|CREDENTIAL|PRIVATE|AUTH|DSN|"
-                         r"DATABASE_URL|CONN(ECTION)?_STR", re.I)
-# Tokens an agent typically needs for a coding task (review, CI, issues).
-TASK_TOKEN_NAME = re.compile(r"^(GITLAB|GL|GITHUB|GH|BITBUCKET|CI|JIRA|LINEAR|SENTRY_AUTH|NPM|PYPI|"
-                             r"CODECOV|VERCEL|NETLIFY)_?[A-Z_]*(TOKEN|KEY|PAT)$|^GH_TOKEN$|^GITHUB_TOKEN$", re.I)
+# A key name is secret when one of its _-separated parts is a secret word, so AUTHOR_NAME, KEYBOARD_LAYOUT,
+# TOKENIZER_MODEL and NEXTAUTH_URL are not. AUTH counts only as the last part (GITHUB_AUTH, not AUTH_PROVIDER).
+SECRET_PARTS = {"KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD", "PWD", "PASS",
+                "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "DSN", "PAT", "APIKEY", "ACCESSKEY", "SECRETKEY",
+                "PRIVATEKEY", "AUTHTOKEN", "ACCESSTOKEN", "CLIENTSECRET"}
+SECRET_KEY_NAMES = {"DATABASE_URL", "CONNECTION_STRING", "CONN_STR", "CONNECTION_STR"}
+
+
+def secret_name(key: str) -> bool:
+    k = key.upper()
+    parts = [x for x in re.split(r"[_.-]", k) if x]
+    return k in SECRET_KEY_NAMES or any(x in SECRET_PARTS for x in parts) or (parts[-1:] == ["AUTH"])
+
+
+# Tokens an agent typically needs for a coding task (review, CI, issues). The service name must be a whole part:
+# GL_TOKEN and CI_JOB_TOKEN match, GLOBAL_API_KEY and CIPHER_KEY do not.
+TASK_TOKEN_NAME = re.compile(r"^(?:GITLAB|GL|GITHUB|GH|BITBUCKET|CI|JIRA|LINEAR|SENTRY|NPM|PYPI|CODECOV|VERCEL|"
+                             r"NETLIFY)(?:_[A-Z0-9]+)*_(?:TOKEN|KEY|PAT)$", re.I)
 PLACEHOLDER = re.compile(r"^$|^(changeme|change_me|change-me|replace_?me|todo|tbd|none|null|nil|xxx+|\*+|\.\.\.|"
                          r"dummy|example|sample|placeholder|secret|password|token|key|test|foo|bar|"
-                         r"your[-_ ][a-z_ -]*|[a-z_ -]*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
+                         r"your[-_ ][a-z_ -]*[0-9]*|[a-z_ -]*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
 
 
 def finding(check, file, line, found, fix, tool=None):
@@ -224,8 +238,9 @@ def parse_env(text: str) -> list[tuple[str, str]]:
         if not m or line.lstrip().startswith("#"):
             continue
         val = m.group(2).strip()
-        if val[:1] in "'\"" and val[-1:] == val[:1] and len(val) >= 2:
-            val = val[1:-1]
+        q = re.match(r"""(["'])(.*?)\1(?:\s+#.*)?\s*$""", val)
+        if q:  # a quoted value, perhaps followed by a comment: API_KEY="your_key_here" # paste it
+            val = q.group(2)
         else:
             val = re.split(r"\s+#", val, maxsplit=1)[0].strip()
         out.append((m.group(1), val))
@@ -238,7 +253,7 @@ def real_secret(key: str, val: str) -> bool:
         return True
     if PLACEHOLDER.match(val.strip()):
         return False
-    return bool(SECRET_NAME.search(key))
+    return secret_name(key)
 
 
 def classify(rel: Path, text_of) -> dict | None:
@@ -530,29 +545,55 @@ def check_gemini(repo: Path, files: list[dict]) -> tuple[list, dict]:
     return out, status
 
 
+def codex_user_config() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+
+
+def codex_denies(cfg) -> list[str] | None:
+    """Deny globs in every permission profile's :workspace_roots; None if the config has the wrong shape."""
+    perms = cfg.get("permissions", {}) if isinstance(cfg, dict) else None
+    if not isinstance(perms, dict):
+        return None
+    out = []
+    for prof in perms.values():
+        fs = prof.get("filesystem", {}) if isinstance(prof, dict) else None
+        roots = fs.get(":workspace_roots", {}) if isinstance(fs, dict) else None
+        if not isinstance(roots, dict):
+            return None
+        out += [k for k, v in roots.items() if v == "deny" and isinstance(k, str)]
+    return out
+
+
 def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
-    path = repo / ".codex" / "config.toml"
+    # SKILL.md suggests the user-level config, so read it as well as the project's.
+    configs = [(".codex/config.toml", repo / ".codex" / "config.toml"), ("~/.codex/config.toml", codex_user_config())]
     envs = [f["file"] for f in files if protected(f) and f.get("kind") == "env file"]
-    status = {"project_config": path.exists(), "read_denied": {}}
+    status = {"project_config": configs[0][1].exists(), "user_config": configs[1][1].exists(), "read_denied": {}}
     if not envs:
         return [], status
-    try:
-        cfg = tomllib.loads(read(path)) if path.exists() else {}
-    except tomllib.TOMLDecodeError:
-        cfg = {}
-    denies = []
-    for prof in (cfg.get("permissions") or {}).values():
-        roots = ((prof or {}).get("filesystem") or {}).get(":workspace_roots") or {} if isinstance(prof, dict) else {}
-        denies += [k for k, v in roots.items() if v == "deny"] if isinstance(roots, dict) else []
-    out = []
+    out, denies = [], []
+    for label, path in configs:
+        if not path.exists():
+            continue
+        try:
+            found = codex_denies(tomllib.loads(read(path)))
+        except tomllib.TOMLDecodeError:
+            found = None
+        if found is None:
+            out.append(finding("codex_config_invalid", label, None, "Codex config is not valid TOML or its "
+                               "`permissions` tables have an unexpected shape, so its deny rules could not be read",
+                               "fix the file; profiles go under `[permissions.<name>.filesystem.\":workspace_roots\"]`",
+                               tool="codex"))
+        else:
+            denies += found
     for rel in envs:
         # Each env file must be covered by a deny glob; a rule for `.env.example` alone does not cover `.env`.
         ok = any(gi_match(k, rel, anchored=True) for k in denies)
         status["read_denied"][rel] = ok
         if not ok:
-            where = "no permission profile in .codex/config.toml" if path.exists() else "there is no .codex/config.toml, so no permission profile"
             out.append(finding("codex_read", rel, None,
-                               f"{where} denies this file to Codex's sandboxed commands",
+                               "no permission profile in .codex/config.toml or ~/.codex/config.toml denies this "
+                               "file to Codex's sandboxed commands",
                                f"add `\"**/{Path(rel).name if not Path(rel).name.startswith('.env.') else '.env.*'}\" = \"deny\"` "
                                "to a permission profile (see SKILL.md, Codex)", tool="codex"))
     return out, status
@@ -572,15 +613,19 @@ USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|sou
                       r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
                          r"api[ _-]?key|pat)\b", re.I)
-_SECRET_FILE = r"(?P<file>\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|\.npmrc|\.pypirc|\.netrc|\.git-credentials)(?![\w-])"
-READERS = r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|dotenv"
+_SECRET_FILE = r"(?P<file>[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|\.npmrc|\.pypirc|\.netrc|\.git-credentials)(?![\w-])"
+READERS = (r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|"
+           r"dotenv|python3?|node|ruby|perl|php|deno|bun")
 # Commands that create, move or list a file without printing what is in it ("`cp .env.example .env`").
 NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "git", "stat"}
 COMMAND_ON_SECRET = re.compile(
     # A known file reader anywhere on the line,
-    rf"\b(?P<cmd>{READERS})\s+(?:[^\s`;&|]+\s+)*?[^\s`;&|]*?(?<![\w-])" + _SECRET_FILE
+    # up to 8 arguments, then the file, perhaps quoted or with a path: cat `.env`, cat ./config/prod.env.
+    # (Bounded so a long line of reader words cannot make the scan quadratic.)
+    rf"\b(?P<cmd>{READERS})\s+(?:[^\s;&|]+\s+){{0,8}}?[`'\"]?(?:[^\s`'\";&|]*/)?" + _SECRET_FILE
     # any command inside backticks whose arguments name a secret file,
-    + rf"|`(?P<cmd2>[a-z][\w.-]*)\s+[^`]*?(?<![\w-])" + _SECRET_FILE.replace("?P<file>", "?P<file2>")
+    + r"|`(?P<cmd2>[a-z][\w.-]*)\s+(?:[^\s`]+\s+){0,8}?['\"]?(?:[^\s`'\"]*/)?"
+    + _SECRET_FILE.replace("?P<file>", "?P<file2>")
     # or the shell's `. .env`.
     + r"|(?:^|[\s`;&|(])(?P<dot>\.)\s+\S*?(?P<file3>\.env(?:\.[\w-]+)*)(?![\w-])", re.I)
 ENV_DUMP = re.compile(r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(?P<b>env|printenv)\s*$|"
@@ -750,7 +795,7 @@ def main(repo_arg: str) -> int:
         "agent_tools": tools,
         "findings": findings,
         "not_checked": "Values are never printed. User-level and managed settings (~/.claude/settings.json, "
-                       "~/.codex/config.toml, Cursor's global ignore list) are not read; neither are Copilot "
+                       "Cursor's global ignore list) are not read (~/.codex/config.toml is); neither are Copilot "
                        "content exclusions, which live in GitHub settings. Secrets already in the shell "
                        "environment, and other ways an agent with a shell can read files, are not detected.",
     }, sys.stdout, indent=2)

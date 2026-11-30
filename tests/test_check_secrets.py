@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -37,8 +38,10 @@ def make(root: Path, files: dict[str, str], git: bool = True, track: list[str] |
     return root
 
 
-def run(root: Path) -> tuple[dict, str]:
-    out = subprocess.run(["python3", str(SCRIPT), str(root)], capture_output=True, text=True, check=True)
+def run(root: Path, codex_home: Path | None = None) -> tuple[dict, str]:
+    # Never read this machine's own ~/.codex/config.toml: point CODEX_HOME at an empty (or given) folder.
+    env = {**os.environ, "CODEX_HOME": str(codex_home or root.parent / f"{root.name}-codex-home")}
+    out = subprocess.run(["python3", str(SCRIPT), str(root)], capture_output=True, text=True, check=True, env=env)
     return json.loads(out.stdout), out.stdout + out.stderr
 
 
@@ -388,3 +391,71 @@ def test_malformed_pattern_reported_not_crash(tmp_path):
 ])
 def test_placeholder_does_not_hide_real_secret(key, val):
     assert cs.real_secret(key, val) is True
+
+
+# ---------------------------------------------------------------- PR #22 second review
+
+@pytest.mark.parametrize("line", [
+    "Run cat production.env first.",
+    "Run cat ./config/prod.env first.",
+    "Run cat `.env` to see the credentials.",
+    "cat app.env",
+    "Run python scripts/load.py .env.production first.",
+    "Run `node print.js ./secrets/prod.env`.",
+])
+def test_command_on_secret_spellings(tmp_path, line):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert "instruction_reads_secret" in checks(data)
+
+
+def test_long_lines_do_not_stall(tmp_path):
+    import time
+    line = "cat " * 50_000 + "a" * 200_000 + " " + "x+y.z-" * 30_000
+    start = time.monotonic()
+    run(make(tmp_path, {"AGENTS.md": line + "\n", ".env": f"V={line[-1000:]}\n"}, git=False))
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("key,val,secret", [
+    ("API_KEY", "your-api-key-1", False), ("SECRET_KEY", "your-secret-key-123", False),
+    ("DB_PASSWORD", "your-prod-db-password-9x2", True),
+    ("AUTHOR_NAME", "Ada", False), ("KEYBOARD_LAYOUT", "us", False), ("TOKENIZER_MODEL", "bpe", False),
+    ("NEXTAUTH_URL", "http://localhost:3000", False), ("AUTH_PROVIDER", "local", False),
+    ("NEXTAUTH_SECRET", "abc-real-value", True), ("GITHUB_AUTH", "abc-real-value", True),
+    ("STRIPE_APIKEY", "abc-real-value", True), ("MONGO_DSN", "abc-real-value", True),
+])
+def test_secret_names_and_placeholders(key, val, secret):
+    assert cs.real_secret(key, val) is secret
+
+
+@pytest.mark.parametrize("key,task", [
+    ("GITLAB_TOKEN", True), ("GL_TOKEN", True), ("CI_JOB_TOKEN", True), ("GH_TOKEN", True),
+    ("SENTRY_AUTH_TOKEN", True), ("GLOBAL_API_KEY", False), ("CIPHER_KEY", False), ("GHOST_ADMIN_KEY", False),
+])
+def test_task_token_names(key, task):
+    assert bool(cs.TASK_TOKEN_NAME.search(key)) is task
+
+
+def test_quoted_placeholder_with_comment(tmp_path):
+    data, _ = run(make(tmp_path, {".env.example": 'API_KEY="your_key_here" # paste it\n'}))
+    assert "template_has_values" not in checks(data)
+
+
+def test_codex_user_config_clears_finding(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    make(root, {".codex/config.toml": "model = 'x'\n", ".env": LEAKY_ENV})
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    assert "codex_read" in checks(run(root, home)[0])
+    (home / "config.toml").write_text(
+        'default_permissions = "p"\n[permissions.p.filesystem.":workspace_roots"]\n"**/*.env" = "deny"\n')
+    data, _ = run(root, home)
+    assert "codex_read" not in checks(data) and data["agent_tools"]["codex"]["user_config"] is True
+
+
+@pytest.mark.parametrize("toml", ['permissions = "deny"\n', '[permissions.p]\nfilesystem = "x"\n',
+                                  "[permissions.p]\nfilesystem = [1]\n", "not = = toml\n"])
+def test_codex_bad_shape_reported_not_crash(tmp_path, toml):
+    data, _ = run(make(tmp_path, {".codex/config.toml": toml, ".env": LEAKY_ENV}))
+    assert "codex_config_invalid" in checks(data) and "codex_read" in checks(data)
