@@ -1,6 +1,6 @@
 ---
 name: handoff
-description: Ends a long agent session cleanly and continues it in a fresh one. Run /handoff in a long session to save a short handoff file, type /clear, then run /handoff again to pick the work up with a small context. Use when a task is finished, the chat has grown long, or the user asks to write or continue from a handoff, including one named by its short id.
+description: Ends a long agent session cleanly and continues it in a fresh one. Run /handoff in a long session to save a short handoff file, type /clear, then run /handoff again to pick the work up with a small context. Use when the user asks to pick up where the last session left off, continue from a handoff (including one named by its short id), or write a handoff. Write one on your own only at a clear cut: the current task is finished or waiting on someone outside the session, and the next step is clear. Never mid-task, even in a long chat.
 argument-hint: "[write | continue | <id>]"
 ---
 
@@ -24,11 +24,28 @@ The script `scripts/handoff.py`, in this skill's folder, names new handoffs and 
 - Bare `/handoff`: if this session has already done work, **write**. If the session is fresh and nothing has been done yet, **continue** from the newest handoff.
 - If it is fresh and there is no handoff (`handoff.py find` prints `NO HANDOFF FOUND`), say so and ask what to work on.
 
+## Only at a clear cut
+
+Write a handoff only at a clear cut. All of these must hold:
+
+- The current task, or the current step of it, is finished: nothing is half-edited, half-run or uncommitted.
+- Nothing in this session is about to return a result you must act on: no question to the user waiting for an answer, no test run or job you started that will finish in a moment.
+- The next step is one concrete action that a fresh session can start from the handoff file alone.
+
+Waiting on someone outside the session (a review, a reply, a merge) counts as a clear cut.
+
+If you are mid-task, do not write one, even when the chat is long, the size hint appears, or auto-compact is near:
+
+- You decided on your own, or the hint suggested it: keep working and say nothing about handoffs. Check again at the next clear cut.
+- The user typed `/handoff` (bare or `write`): say in one line what is left before the clear cut, finish it, then write. If that will take more than a few minutes, ask whether to finish first or write now and note the unfinished step under Open.
+
 ## When to write one
+
+Once you are at a clear cut:
 
 - A task is finished and the next one is unrelated.
 - The chat is getting long. Write the handoff before the tool auto-compacts the chat: a compacted summary is lossy, and a handoff you wrote on purpose keeps what matters.
-- Auto-compact already fired. Treat that as a missed handoff: write one now, then start fresh instead of working on in the compacted chat.
+- Auto-compact already fired. Treat that as a missed handoff: write one at the next clear cut, then start fresh instead of working on in the compacted chat.
 
 Leave auto-compact on. It is the safety net for the times you forget.
 
@@ -79,7 +96,7 @@ and acted on by the next session.
 10. If the handoff path is inside the repo, commit it with the work, so it travels with the branch. If it is outside (`HANDOFF_DIR`), don't commit anything for it.
 11. End your reply with exactly: `Handoff <id> saved to <path>. Type /clear, then /handoff to continue (or /handoff <id> in any session).`
 
-If work is still mid-step, finish the step first, then write the handoff.
+If you are not at a clear cut, see "Only at a clear cut" above: finish first.
 
 ## Continue from a handoff
 
@@ -94,3 +111,4 @@ If work is still mid-step, finish the step first, then write the handoff.
 
 - A quick question with a short answer.
 - A session that is still small and on the same task.
+- Mid-task, even in a long session. Wait for a clear cut.
