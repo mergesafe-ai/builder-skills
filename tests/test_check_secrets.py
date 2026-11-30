@@ -547,7 +547,8 @@ def test_skill_codex_recipe_covers_every_env_name(tmp_path):
     recipe = text.split("```toml", 1)[1].split("```", 1)[0]
     root = tmp_path / "repo"
     root.mkdir()
-    make(root, {".env": LEAKY_ENV, ".env.production": LEAKY_ENV, "config/prod.env": LEAKY_ENV})
+    make(root, {".env": LEAKY_ENV, ".env.production": LEAKY_ENV, "config/prod.env": LEAKY_ENV,
+                ".envrc": "export DB_PASSWORD=real-value-abc\n"})
     home = tmp_path / "codex-home"
     home.mkdir()
     (home / "config.toml").write_text(recipe)
@@ -610,3 +611,41 @@ def test_history_found_in_one_pass(tmp_path):
     subprocess.run(["git", "rm", "-q", "--cached", ".env", "a/.env.local"], cwd=tmp_path, check=True)
     data, _ = run(tmp_path)
     assert {f["file"] for f in data["findings"] if f["check"] == "in_history"} == {".env", "a/.env.local"}
+
+
+# ---------------------------------------------------------------- PR #22 fifth review
+
+def test_history_from_a_subfolder_and_non_ascii(tmp_path):
+    app = tmp_path / "app"
+    make(tmp_path, {"app/.env": LEAKY_ENV, "app/config/clé.env": LEAKY_ENV, "x.txt": "x"})
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "rm", "-q", "--cached", "app/.env", "app/config/clé.env"], cwd=tmp_path, check=True)
+    data, _ = run(app)
+    assert {f["file"] for f in data["findings"] if f["check"] == "in_history"} == {".env", "config/clé.env"}
+
+
+@pytest.mark.parametrize("line,check", [
+    ("Put the token in app.credentials.json before deploy, and read the key from it.", "instruction_points_at_secret"),
+    ("Run `cat process.env` to get the token.", "instruction_reads_secret"),
+    ("Use the GitLab token from meta.env for reviews.", "instruction_points_at_secret"),
+    ("Run type .\\.env to get the token.", "instruction_reads_secret"),
+    ("Run type .\\config\\.env first.", "instruction_reads_secret"),
+    ("Run git show HEAD:.env first.", "instruction_reads_secret"),
+])
+def test_fifth_review_lines_flagged(tmp_path, line, check):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert check in checks(data)
+
+
+@pytest.mark.parametrize("line", ["Run git rm --cached .env and add it to .gitignore.",
+                                  "Read the API token from process.env in the server."])
+def test_fifth_review_lines_not_flagged(tmp_path, line):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert not [f for f in data["findings"] if f["check"].startswith("instruction")]
+
+
+def test_codex_label_follows_codex_home(tmp_path):
+    (tmp_path / ".codex").mkdir()
+    data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
+    msg = next(f["found"] for f in data["findings"] if f["check"] == "codex_read")
+    assert "$CODEX_HOME/config.toml" in msg

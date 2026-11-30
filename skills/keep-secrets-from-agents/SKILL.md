@@ -90,6 +90,7 @@ Words used below:
    "**/.env" = "deny"
    "**/.env.*" = "deny"
    "**/*.env" = "deny"
+   "**/.envrc" = "deny"
    ```
 
    The script reads this file too (or `$CODEX_HOME/config.toml`), so after the user adds it a re-run shows whether every env file is covered.
@@ -132,7 +133,7 @@ Say this to the user; don't overstate what the rules do.
 - **Deny and ignore rules are guardrails, not a sandbox.** They stop an agent's own file tools and the commands it usually writes. An agent with a general shell can still find other ways: a Python or Node script that opens the file, `grep -r` over the folder, `sh -c 'env'`, a full path to the program. Claude Code's docs say so for Read and Bash rules; Cursor's say the terminal and MCP tools aren't covered; Copilot's say content exclusion is not a security boundary.
 - **Secrets already in the shell environment** reach every command the agent runs unless the tool strips them (Claude Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, Codex's `shell_environment_policy`).
 - **What holds**: run the agent where production credentials don't exist (a container, VM or the tool's OS-level sandbox, such as Claude Code's `sandbox` settings with `filesystem.denyRead`), and give it only a task-scoped, short-lived token.
-- The script reads the project, plus the user's `~/.codex/config.toml` for Codex. It does not read other user-level or managed settings (such as `~/.claude/settings.json`), and it does not scan source code for hard-coded secrets.
+- The script reads the project, plus the user's Codex config (`$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `CODEX_HOME` is unset). It does not read other user-level or managed settings (such as `~/.claude/settings.json`), and it does not scan source code for hard-coded secrets.
 
 ## Rules
 

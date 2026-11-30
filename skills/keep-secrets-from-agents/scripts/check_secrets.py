@@ -221,8 +221,12 @@ def committed_paths(repo: Path, rels: list[str]) -> set[str]:
     """Which of these paths were ever committed, in one history walk rather than one per file."""
     if not rels:
         return set()
-    r = git(repo, "log", "--all", "--format=", "--name-only", "--", *rels)
-    return {l for l in r.stdout.splitlines() if l} & set(rels) if r and r.returncode == 0 else set()
+    # -z: names unquoted even when non-ASCII; --relative: relative to the scanned folder, like rels.
+    r = git(repo, "-c", "core.quotePath=false", "log", "--all", "--format=", "--name-only", "-z", "--relative",
+            "--", *rels)
+    if not (r and r.returncode == 0):
+        return set()
+    return {x.strip("\n") for x in r.stdout.split("\0")} & set(rels)
 
 
 def gitignored(repo: Path, rel: str) -> bool:
@@ -576,7 +580,8 @@ def codex_denies(cfg) -> list[str] | None:
 
 def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
     # SKILL.md suggests the user-level config, so read it as well as the project's.
-    configs = [(".codex/config.toml", repo / ".codex" / "config.toml"), ("~/.codex/config.toml", codex_user_config())]
+    user_label = "$CODEX_HOME/config.toml" if os.environ.get("CODEX_HOME") else "~/.codex/config.toml"
+    configs = [(".codex/config.toml", repo / ".codex" / "config.toml"), (user_label, codex_user_config())]
     envs = [f["file"] for f in files if protected(f) and f.get("kind") == "env file"]
     status = {"project_config": configs[0][1].exists(), "user_config": configs[1][1].exists(), "read_denied": {}}
     if not envs:
@@ -603,7 +608,7 @@ def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
         if not ok:
             have = [label for label, path in configs if path.exists()]
             where = (f"no permission profile in {' or '.join(have)}" if have else
-                     "there is no .codex/config.toml or ~/.codex/config.toml, so no permission profile")
+                     f"there is no .codex/config.toml or {user_label}, so no permission profile")
             out.append(finding("codex_read", rel, None, f"{where} denies this file to Codex's sandboxed commands",
                                f"add `\"**/{claude_pattern({'file': rel, 'kind': 'env file'})}\" = \"deny\"` "
                                "to a permission profile (see SKILL.md, Codex)", tool="codex"))
@@ -618,17 +623,26 @@ def copilot_in_use(repo: Path) -> bool:
 
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md", "skill.md", "agent.md"}
-SECRET_REF = re.compile(r"(?<![\w.-])([\w-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|"
+SECRET_REF = re.compile(r"(?<![\w-])([\w-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|"
                         r"\.npmrc|\.pypirc|\.netrc|\.git-credentials|service[-_]account[\w-]*\.json)(?![\w-])", re.I)
-# Code that reads variables, not a file: process.env.TOKEN, import.meta.env.KEY.
-NOT_FILES = re.compile(r"^(process|meta|import\.meta)\.env(\.|$)", re.I)
+# In prose, `process.env` / `process.env.TOKEN` / `import.meta.env.KEY` is the JavaScript object, not a file.
+# Only references are excused; a command on it (`cat process.env`) is still flagged.
+NOT_FILES = re.compile(r"^(process|meta)\.env(\.[A-Za-z_]\w*)?$", re.I)
+
+
+def code_ref(line: str, r: re.Match) -> bool:
+    """process.env[.NAME], or meta.env[.NAME] only as part of import.meta.env."""
+    name = r.group(1)
+    if not NOT_FILES.match(name):
+        return False
+    return name.lower().startswith("process") or line[:r.start()].lower().endswith("import.")
 USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|source|cat|print|echo|show|take|"
                       r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
                          r"api[ _-]?key|pat)\b", re.I)
 _SECRET_FILE = r"(?P<file>[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|\.npmrc|\.pypirc|\.netrc|\.git-credentials)(?![\w-])"
 READERS = (r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|"
-           r"dotenv|python3?|node|ruby|perl|php|deno|bun")
+           r"dotenv|python3?|node|ruby|perl|php|deno|bun|git")
 # Commands that create, move or list a file without printing what is in it ("`cp .env.example .env`").
 NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "stat"}
 # git prints a file's contents only with some subcommands (`git show HEAD:.env`), not `git rm --cached .env`.
@@ -642,9 +656,9 @@ COMMAND_ON_SECRET = re.compile(
     # A known file reader anywhere on the line,
     # up to 8 arguments, then the file, perhaps quoted or with a path: cat `.env`, cat ./config/prod.env.
     # (Bounded so a long line of reader words cannot make the scan quadratic.)
-    rf"\b(?P<cmd>{READERS})\s+(?:[^\s;&|]+\s+){{0,8}}?[`'\"]?(?:[^\s`'\";&|]*[/:])?" + _SECRET_FILE
+    rf"\b(?P<cmd>{READERS})\s+(?:[^\s;&|]+\s+){{0,8}}?[`'\"]?(?:[^\s`'\";&|]*[/:\\])?" + _SECRET_FILE
     # any command inside backticks whose arguments name a secret file,
-    + r"|`(?P<cmd2>[a-z][\w.-]*)\s+(?:[^\s`]+\s+){0,8}?['\"]?(?:[^\s`'\"]*[/:])?"  # a path, or git's REV:path
+    + r"|`(?P<cmd2>[a-z][\w.-]*)\s+(?:[^\s`]+\s+){0,8}?['\"]?(?:[^\s`'\"]*[/:\\])?"  # a path (/ or \\), or git's REV:path
     + _SECRET_FILE.replace("?P<file>", "?P<file2>")
     # or the shell's `. .env`.
     + r"|(?:^|[\s`;&|(])(?P<dot>\.)\s+\S*?(?P<file3>\.env(?:\.[\w-]+)*)(?![\w-])", re.I)
@@ -752,9 +766,9 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
                 if re.search(rf"\b{re.escape(k)}\b", line):
                     keys_named.add(k)
             refs = [r for r in SECRET_REF.finditer(line) if not is_template(r.group(1)) and not negated(line, r)
-                    and not NOT_FILES.match(r.group(1))]
+                    and not code_ref(line, r)]
             cmd = first_live(COMMAND_ON_SECRET.finditer(line), line, lambda m: is_template(cmd_parts(m)[1])
-                             or not_reading(m) or bool(NOT_FILES.match(cmd_parts(m)[1])))
+                             or not_reading(m))
             if cmd:
                 verb, target = cmd_parts(cmd)
                 pointed.add(Path(target).name)
@@ -840,7 +854,7 @@ def main(repo_arg: str) -> int:
         "agent_tools": tools,
         "findings": findings,
         "not_checked": "Values are never printed. User-level and managed settings (~/.claude/settings.json, "
-                       "Cursor's global ignore list) are not read (~/.codex/config.toml is); neither are Copilot "
+                       "Cursor's global ignore list) are not read (the Codex user config, $CODEX_HOME/config.toml or else ~/.codex/config.toml, is); neither are Copilot "
                        "content exclusions, which live in GitHub settings. Secrets already in the shell "
                        "environment, and other ways an agent with a shell can read files, are not detected.",
     }, sys.stdout, indent=2)
