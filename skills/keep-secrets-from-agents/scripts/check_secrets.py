@@ -5,9 +5,9 @@ Standard library only, no network. Reads the project's files and prints JSON
 findings. It changes nothing: fixing is the skill's job.
 
 It never prints a secret value. Secret files are read only to tell real values
-from placeholders and to list key NAMES. Lines quoted from instruction files
-are cut to the matched words and any token-looking text is replaced with
-[redacted].
+from placeholders and to list key NAMES. Instruction-file findings give the
+file, the line number and the matched trigger (a command name, a secret file
+name, a variable name), never the surrounding text of the line.
 
 Checks:
   1. secret files (.env, keys, credential files): tracked by git? gitignored?
@@ -33,12 +33,14 @@ import tomllib
 from pathlib import Path
 
 SKILL_NAME = "keep-secrets-from-agents"
-SKIP_DIRS = {"node_modules", ".git", ".venv", "venv", "env", "dist", "build", "__pycache__",
-             ".next", ".nuxt", ".tox", ".mypy_cache", ".pytest_cache", "vendor", "target", ".terraform"}
+# Dependency and cache folders. Python virtualenvs are skipped by their pyvenv.cfg, not by name, so a
+# folder called env/, dist/, build/, vendor/ or target/ holding a real .env is still scanned.
+SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".next", ".nuxt", ".tox", ".mypy_cache", ".pytest_cache",
+             ".terraform"}
 MAX_BYTES = 1_000_000
 
 TEMPLATE_SUFFIXES = ("example", "sample", "template", "tmpl", "dist", "defaults", "default", "schema", "test.example")
-SSH_KEYS = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk"}
+SSH_KEYS = {"id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", "id_xmss"}
 
 # Known token shapes. Used to classify values and to redact excerpts; never printed.
 TOKEN_SHAPES = [
@@ -62,7 +64,7 @@ TASK_TOKEN_NAME = re.compile(r"^(GITLAB|GL|GITHUB|GH|BITBUCKET|CI|JIRA|LINEAR|SE
                              r"CODECOV|VERCEL|NETLIFY)_?[A-Z_]*(TOKEN|KEY|PAT)$|^GH_TOKEN$|^GITHUB_TOKEN$", re.I)
 PLACEHOLDER = re.compile(r"^$|^(changeme|change_me|change-me|replace_?me|todo|tbd|none|null|nil|xxx+|\*+|\.\.\.|"
                          r"dummy|example|sample|placeholder|secret|password|token|key|test|foo|bar|"
-                         r"your[-_ ].*|.*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
+                         r"your[-_ ][a-z_ -]*|[a-z_ -]*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
 
 
 def finding(check, file, line, found, fix, tool=None):
@@ -90,7 +92,8 @@ def walk(repo: Path):
     for root, dirs, files in os.walk(repo):
         rel_root = Path(root).relative_to(repo)
         # Skip build and dependency folders, and copies of this skill (its own text mentions .env).
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d == SKILL_NAME and "skills" in rel_root.parts)]
+        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not (d == SKILL_NAME and "skills" in rel_root.parts)
+                   and not (Path(root) / d / "pyvenv.cfg").exists()]
         for f in files:
             yield (Path(root) / f).relative_to(repo)
 
@@ -121,12 +124,17 @@ def _glob_to_regex(pat: str) -> str:
                 out += re.escape(pat[i])
                 i += 1
             else:
-                out += pat[i:j + 1]
+                cls = pat[i + 1:j]
+                # gitignore negates a class with [!...]; Python regex uses [^...].
+                out += "[" + ("^" + cls[1:] if cls.startswith("!") else cls) + "]"
                 i = j + 1
         else:
             out += re.escape(pat[i])
             i += 1
     return out
+
+
+BAD_PATTERNS: set[str] = set()
 
 
 def gi_match(pattern: str, rel: str, anchored: bool | None = None) -> bool:
@@ -139,7 +147,12 @@ def gi_match(pattern: str, rel: str, anchored: bool | None = None) -> bool:
     if anchored is None:
         anchored = "/" in pat
     pat = pat.lstrip("/")
-    rx = re.compile(_glob_to_regex(pat) + "$")
+    try:
+        rx = re.compile(_glob_to_regex(pat) + "$")
+    except re.error:
+        # A malformed class such as [z-a]: match nothing, and report it rather than crash the scan.
+        BAD_PATTERNS.add(pattern.strip())
+        return False
     parts = rel.split("/")
     # A pattern matches the file itself, or any directory above it.
     candidates = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
@@ -220,10 +233,11 @@ def parse_env(text: str) -> list[tuple[str, str]]:
 
 
 def real_secret(key: str, val: str) -> bool:
-    if PLACEHOLDER.match(val.strip()):
-        return False
+    # A known token shape is a secret even inside placeholder-looking text.
     if TOKEN_RE.search(val):
         return True
+    if PLACEHOLDER.match(val.strip()):
+        return False
     return bool(SECRET_NAME.search(key))
 
 
@@ -345,8 +359,11 @@ def load_json(path: Path) -> dict | None:
 def claude_rule_matches(content: str, rel: str, repo: Path) -> bool:
     """Does Read(content) cover the project file at rel? Per code.claude.com/docs/en/permissions."""
     c = content.strip()
-    if c in ("", "*", "**", "./**", "/**", "**/*"):
+    if c in ("", "**", "./**", "/**", "**/*"):
         return True
+    if c in ("*", "./*", "/*"):
+        # `*` stays within one path segment: only files directly in the project root.
+        return "/" not in rel
     if c.startswith("//"):
         return gi_match(c[2:], (repo / rel).resolve().as_posix().lstrip("/"), anchored=True)
     if c.startswith("~/"):
@@ -405,7 +422,16 @@ def check_claude(repo: Path, files: list[dict], needed: bool) -> tuple[list, dic
                                    "Claude Code skips it and none of its deny rules apply",
                                    "fix the JSON (no comments, no trailing commas)", tool="claude_code"))
             continue
-        deny = (data.get("permissions") or {}).get("deny") or []
+        perms = data.get("permissions") if isinstance(data, dict) else None
+        deny = perms.get("deny") if isinstance(perms, dict) else None
+        if not isinstance(data, dict) or (perms is not None and not isinstance(perms, dict)) \
+                or (deny is not None and not isinstance(deny, list)):
+            out.append(finding("claude_settings_invalid", s, None, "settings file is valid JSON but not the "
+                               "expected shape (an object whose `permissions.deny` is a list), so its deny rules "
+                               "could not be read", "make it `{\"permissions\": {\"deny\": [...]}}`",
+                               tool="claude_code"))
+            continue
+        deny = deny or []
         deny_by_file[s] = [r for r in deny if isinstance(r, str)]
     rules = [r for s in CLAUDE_SETTINGS for r in deny_by_file.get(s, [])]
     shared = deny_by_file.get(".claude/settings.json", [])
@@ -506,23 +532,30 @@ def check_gemini(repo: Path, files: list[dict]) -> tuple[list, dict]:
 
 def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
     path = repo / ".codex" / "config.toml"
-    status = {"project_config": path.exists(), "env_deny_rule": False}
-    if not path.exists() or not any(protected(f) for f in files):
+    envs = [f["file"] for f in files if protected(f) and f.get("kind") == "env file"]
+    status = {"project_config": path.exists(), "read_denied": {}}
+    if not envs:
         return [], status
     try:
-        cfg = tomllib.loads(read(path))
+        cfg = tomllib.loads(read(path)) if path.exists() else {}
     except tomllib.TOMLDecodeError:
         cfg = {}
+    denies = []
     for prof in (cfg.get("permissions") or {}).values():
-        roots = ((prof or {}).get("filesystem") or {}).get(":workspace_roots") or {}
-        if any(v == "deny" and ".env" in k for k, v in roots.items()):
-            status["env_deny_rule"] = True
-    if status["env_deny_rule"]:
-        return [], status
-    return [finding("codex_read", ".codex/config.toml", None,
-                    "no permission profile here denies `.env` files to Codex's sandboxed commands",
-                    "add a `\"**/*.env\" = \"deny\"` rule to a permission profile (see SKILL.md, Codex)",
-                    tool="codex")], status
+        roots = ((prof or {}).get("filesystem") or {}).get(":workspace_roots") or {} if isinstance(prof, dict) else {}
+        denies += [k for k, v in roots.items() if v == "deny"] if isinstance(roots, dict) else []
+    out = []
+    for rel in envs:
+        # Each env file must be covered by a deny glob; a rule for `.env.example` alone does not cover `.env`.
+        ok = any(gi_match(k, rel, anchored=True) for k in denies)
+        status["read_denied"][rel] = ok
+        if not ok:
+            where = "no permission profile in .codex/config.toml" if path.exists() else "there is no .codex/config.toml, so no permission profile"
+            out.append(finding("codex_read", rel, None,
+                               f"{where} denies this file to Codex's sandboxed commands",
+                               f"add `\"**/{Path(rel).name if not Path(rel).name.startswith('.env.') else '.env.*'}\" = \"deny\"` "
+                               "to a permission profile (see SKILL.md, Codex)", tool="codex"))
+    return out, status
 
 
 def copilot_in_use(repo: Path) -> bool:
@@ -539,21 +572,62 @@ USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|sou
                       r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
                          r"api[ _-]?key|pat)\b", re.I)
-COMMAND_ON_SECRET = re.compile(r"\b(cat|less|more|head|tail|source|bat|type|grep)\s+(?:-\S+\s+)*\S*"
-                               r"(\.env(?:\.[\w-]+)*|credentials\.json|id_rsa|\.pem)\b|(?:^|[\s`;&|(])\.\s+\S*\.env\b",
-                               re.I)
-ENV_DUMP = re.compile(r"`\s*(env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(env|printenv)\s*$|"
-                      r"\bprintenv\b|\b(print|dump|show|list|output|echo|display)\b[^.\n]{0,30}\b(the\s+)?"
-                      r"(shell\s+)?environment(\s+variables)?\b|\becho\s+\"?\$\{?[A-Z_]*(TOKEN|KEY|SECRET|PASSWORD)",
+_SECRET_FILE = r"(?P<file>\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|\.npmrc|\.pypirc|\.netrc|\.git-credentials)(?![\w-])"
+READERS = r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|dotenv"
+# Commands that create, move or list a file without printing what is in it ("`cp .env.example .env`").
+NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "git", "stat"}
+COMMAND_ON_SECRET = re.compile(
+    # A known file reader anywhere on the line,
+    rf"\b(?P<cmd>{READERS})\s+(?:[^\s`;&|]+\s+)*?[^\s`;&|]*?(?<![\w-])" + _SECRET_FILE
+    # any command inside backticks whose arguments name a secret file,
+    + rf"|`(?P<cmd2>[a-z][\w.-]*)\s+[^`]*?(?<![\w-])" + _SECRET_FILE.replace("?P<file>", "?P<file2>")
+    # or the shell's `. .env`.
+    + r"|(?:^|[\s`;&|(])(?P<dot>\.)\s+\S*?(?P<file3>\.env(?:\.[\w-]+)*)(?![\w-])", re.I)
+ENV_DUMP = re.compile(r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(?P<b>env|printenv)\s*$|"
+                      r"\b(?P<c>printenv)\b|\b(?P<d>print|dump|show|list|output|echo|display)\b[^.;\n]{0,30}\b(the\s+)?"
+                      r"(shell\s+)?environment(\s+variables)?\b|\b(?P<e>echo)\s+\"?\$\{?(?P<var>[A-Z_]*(TOKEN|KEY|SECRET|PASSWORD)[A-Z_]*)",
                       re.I | re.M)
 
 
 NEGATED = re.compile(r"\b(never|don't|do not|must not|mustn't|should not|shouldn't|not allowed to|avoid)\b", re.I)
 
 
+CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|,\s*(?:but|then|and then|instead)\b|\bbut\b|\binstead\b", re.I)
+
+
+def clause_start(line: str, pos: int) -> int:
+    start = 0
+    for b in CLAUSE_BREAK.finditer(line, 0, pos):
+        start = b.end()
+    return start
+
+
 def negated(line: str, m: re.Match) -> bool:
-    """A line that forbids the action ("Never read .env") is a guard, not an instruction to do it."""
-    return bool(NEGATED.search(line[:m.start()]))
+    """A clause that forbids the action ("Never read .env") is a guard, not an instruction to do it.
+    Only the clause holding the match counts: "Never print secrets; use the token in .env" is not a guard."""
+    return bool(NEGATED.search(line[clause_start(line, m.start()):m.start()]))
+
+
+def first_live(matches, line: str, skip=lambda m: False):
+    """The first match that is not negated in its own clause (and not skipped)."""
+    return next((m for m in matches if not skip(m) and not negated(line, m)), None)
+
+
+def cmd_parts(m: re.Match) -> tuple[str, str]:
+    if m.group("dot"):
+        return ".", m.group("file3")
+    if m.group("cmd2"):
+        return m.group("cmd2"), m.group("file2")
+    return m.group("cmd"), m.group("file")
+
+
+def dump_label(m: re.Match) -> str:
+    """The trigger words only; never the text around them."""
+    if m.group("var"):
+        return f"echo ${m.group('var')}"
+    if m.group("d"):
+        return f"{m.group('d').lower()} ... environment"
+    return re.sub(r"\s+", " ", (m.group("a") or m.group("b") or m.group("c")).strip())
 
 
 def instruction_files(repo: Path) -> list[Path]:
@@ -567,11 +641,6 @@ def instruction_files(repo: Path) -> list[Path]:
                 or p.startswith(".gemini/") and p.endswith(".md"):
             out.append(rel)
     return sorted(out)
-
-
-def excerpt(line: str, m: re.Match) -> str:
-    start, end = max(0, m.start() - 40), min(len(line), m.end() + 40)
-    return redact(line[start:end].strip())
 
 
 def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[str], set[str], set[str]]:
@@ -593,23 +662,24 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
             for k in secret_names:
                 if re.search(rf"\b{re.escape(k)}\b", line):
                     keys_named.add(k)
-            refs = [r for r in SECRET_REF.finditer(line) if not is_template(r.group(1))]
-            cmd = COMMAND_ON_SECRET.search(line)
-            if cmd and not is_template(cmd.group(2) or ".env") and not negated(line, cmd):
-                pointed.add(Path(cmd.group(2) or ".env").name)
+            refs = [r for r in SECRET_REF.finditer(line) if not is_template(r.group(1)) and not negated(line, r)]
+            cmd = first_live(COMMAND_ON_SECRET.finditer(line), line, lambda m: is_template(cmd_parts(m)[1])
+                             or cmd_parts(m)[0].lower() in NOT_READERS)
+            if cmd:
+                verb, target = cmd_parts(cmd)
+                pointed.add(Path(target).name)
                 out.append(finding("instruction_reads_secret", p, n,
-                                   f"tells the agent to run a command on a secret file: \"{excerpt(line, cmd)}\"",
+                                   f"tells the agent to run `{verb}` on the secret file {target}",
                                    "remove the line; give the agent a task-scoped token instead (SKILL.md, step 5)"))
-            elif refs and USE_VERB.search(line) and SECRET_WORD.search(line) and not negated(line, refs[0]):
+            elif refs and USE_VERB.search(line) and SECRET_WORD.search(line):
                 pointed.update(Path(r.group(1)).name for r in refs)
                 out.append(finding("instruction_points_at_secret", p, n,
-                                   f"points the agent at {refs[0].group(1)} for a secret: "
-                                   f"\"{excerpt(line, refs[0])}\"",
+                                   f"points the agent at {refs[0].group(1)} for a secret",
                                    "replace with a task-scoped token the user creates (SKILL.md, step 5)"))
-            dump = ENV_DUMP.search(line)
-            if dump and not negated(line, dump):
+            dump = first_live(ENV_DUMP.finditer(line), line)
+            if dump:
                 out.append(finding("instruction_dumps_env", p, n,
-                                   f"tells the agent to print the environment or a secret: \"{excerpt(line, dump)}\"",
+                                   f"tells the agent to print the environment or a secret (`{dump_label(dump)}`)",
                                    "remove the line; if a value is needed, inject it only into the one command"))
     return out, scanned, keys_named, pointed
 
@@ -666,6 +736,11 @@ def main(repo_arg: str) -> int:
                                     "not in a file, so this script cannot see it"}
     findings += instr
     findings += check_mixed(files, pointed, keys_named)
+    for pat in sorted(BAD_PATTERNS):
+        findings.append(finding("invalid_pattern", None, None,
+                                f"the ignore or permission pattern `{redact(pat)}` is not a valid glob, so this "
+                                "check treated it as matching nothing; the tool may reject or ignore it too",
+                                "fix the pattern (for example an empty or reversed `[...]` range)"))
 
     json.dump({
         "repo": str(repo),

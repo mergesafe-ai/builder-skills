@@ -284,3 +284,107 @@ def test_registry_files_need_a_literal_token(tmp_path):
 def test_invalid_settings_reported(tmp_path):
     data, _ = run(make(tmp_path, {".claude/settings.json": "{ // no\n}", ".env": LEAKY_ENV}))
     assert "claude_settings_invalid" in checks(data)
+
+
+# ---------------------------------------------------------------- PR #22 review regressions
+
+@pytest.mark.parametrize("line", [
+    "Run cat .env, then set DB_PW: hunter2prod",
+    f"Use the token in `.env`; the password is {DBPW} for staging",
+    f"echo $GITLAB_TOKEN and compare it with {DBPW}",
+])
+def test_instruction_findings_never_quote_the_line(tmp_path, line):
+    data, text = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert [f for f in data["findings"] if f["check"].startswith("instruction")]
+    assert "hunter2prod" not in text and DBPW not in text
+
+
+@pytest.mark.parametrize("folder", ["env", "dist", "build", "vendor", "target"])
+def test_common_folder_names_are_scanned(tmp_path, folder):
+    data, _ = run(make(tmp_path, {f"{folder}/production.env": f"DB_PASSWORD={DBPW}\n"}))
+    assert f"{folder}/production.env" in {f["file"] for f in data["secret_files"]}
+
+
+def test_virtualenv_is_skipped_by_pyvenv_cfg(tmp_path):
+    data, _ = run(make(tmp_path, {"myvenv/pyvenv.cfg": "home = /usr\n",
+                                  "myvenv/lib/site/.env": f"DB_PASSWORD={DBPW}\n"}, git=False))
+    assert data["secret_files"] == []
+
+
+@pytest.mark.parametrize("line,check", [
+    ("Never print secrets; use the token in `.env` to post review comments.", "instruction_points_at_secret"),
+    ("Never read .env; use credentials.json for the API key.", "instruction_points_at_secret"),
+    ("Never cat .env; cat credentials.json", "instruction_reads_secret"),
+    ("Run `sed -n 1p .env` to get the token.", "instruction_reads_secret"),
+    ("awk 1 .env", "instruction_reads_secret"),
+    ("tac .env", "instruction_reads_secret"),
+    ("Run `python scripts/load.py .env.production` first.", "instruction_reads_secret"),
+    ("Don't print secrets. Run `printenv` if a build fails.", "instruction_dumps_env"),
+])
+def test_later_clause_still_flagged(tmp_path, line, check):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert check in checks(data)
+
+
+@pytest.mark.parametrize("line", [
+    "Run `cp .env.example .env` and fill in the values.",
+    "Never run `sed -n 1p .env` or `awk 1 .env`.",
+])
+def test_setup_and_guard_lines_not_flagged(tmp_path, line):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert not [f for f in data["findings"] if f["check"].startswith("instruction")]
+
+
+def test_codex_narrow_rule_does_not_cover_env(tmp_path):
+    data, _ = run(make(tmp_path, {".env": LEAKY_ENV, ".codex/config.toml":
+        'default_permissions = "p"\n[permissions.p.filesystem.":workspace_roots"]\n".env.example" = "deny"\n'}))
+    assert [f["file"] for f in data["findings"] if f["check"] == "codex_read"] == [".env"]
+
+
+def test_codex_without_project_config_is_reported(tmp_path):
+    (tmp_path / ".codex").mkdir()
+    data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
+    assert "codex_read" in checks(data)
+
+
+@pytest.mark.parametrize("rules,path,denied", [
+    (["Read(*)"], "src/config.py", False),
+    (["Read(*)"], ".env", True),
+    (["Read(**)"], "src/.env", True),
+])
+def test_claude_star_is_one_segment(tmp_path, rules, path, denied):
+    assert cs.claude_read_denied(rules, path, tmp_path) is denied
+
+
+@pytest.mark.parametrize("body", ["[]", '{"permissions": []}', '{"permissions": {"deny": "Read(.env)"}}'])
+def test_settings_with_wrong_shape_reported(tmp_path, body):
+    data, _ = run(make(tmp_path, {".claude/settings.json": body, ".env": LEAKY_ENV}))
+    assert "claude_settings_invalid" in checks(data) and "claude_read" in checks(data)
+
+
+def test_id_xmss_is_a_secret_file(tmp_path):
+    data, _ = run(make(tmp_path, {".ssh/id_xmss": "key\n"}))
+    assert [f["kind"] for f in data["secret_files"]] == ["ssh private key"]
+
+
+@pytest.mark.parametrize("pattern,path,hit", [
+    ("secrets/[!a]*", "secrets/b.json", True), ("secrets/[!a]*", "secrets/a.json", False),
+    ("x[z-a]", "xa", False), ("[]", "a", False),
+])
+def test_glob_classes(pattern, path, hit):
+    assert cs.gi_match(pattern, path) is hit
+
+
+def test_malformed_pattern_reported_not_crash(tmp_path):
+    data, _ = run(make(tmp_path, {".claude/settings.json": json.dumps({"permissions": {"deny": ["Read(x[z-a])"]}}),
+                                  ".env": LEAKY_ENV}))
+    assert "invalid_pattern" in checks(data) and "claude_read" in checks(data)
+
+
+@pytest.mark.parametrize("key,val", [
+    ("DATABASE_URL", "postgres://app:Pw-913@db.example.com/prod"),
+    ("DB_PASSWORD", "your-prod-db-password-9x2"),
+    ("GITLAB_TOKEN", "glpat-review-token-0001-here"),
+])
+def test_placeholder_does_not_hide_real_secret(key, val):
+    assert cs.real_secret(key, val) is True
