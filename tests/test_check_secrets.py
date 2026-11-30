@@ -131,6 +131,17 @@ def test_never_prints_a_secret_value(tmp_path):
     files[".npmrc"] = f"//registry.npmjs.org/:_authToken={HR}\n"
     files["deploy/key.pem"] = f"-----BEGIN RSA PRIVATE KEY-----\n{BI}\n-----END RSA PRIVATE KEY-----\n"
     files[".env.sample"] = f"DB_PASSWORD={DBPW}\n"
+    # Every other kind of secret file the script reads, each with a planted value.
+    files["credentials.json"] = f'{{"token": "{GITLAB}"}}\n'
+    files["gcp-sa.json"] = f'{{"type": "service_account", "private_key": "{HR}"}}\n'
+    files[".pypirc"] = f"[pypi]\npassword = {BI}\n"
+    files[".netrc"] = f"machine x login u password {DBPW}\n"
+    files[".git-credentials"] = f"https://u:{GITLAB}@github.com\n"
+    files[".ssh/id_rsa"] = f"-----BEGIN OPENSSH PRIVATE KEY-----\n{HR}\n"
+    files[".aws/credentials"] = f"[default]\naws_secret_access_key = {BI}\n"
+    files["infra/terraform.tfstate"] = f'{{"password": "{DBPW}"}}\n'
+    files[".envrc"] = f"export DB_PASSWORD={DBPW}\n"
+    files[".cursorrules"] = f"Use the token {GITLAB} from .env, then `printenv {DBPW}`.\n"
     data, text = run(make(tmp_path, files))
     for v in VALUES:
         assert v not in text
@@ -649,3 +660,98 @@ def test_codex_label_follows_codex_home(tmp_path):
     data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
     msg = next(f["found"] for f in data["findings"] if f["check"] == "codex_read")
     assert "$CODEX_HOME/config.toml" in msg
+
+
+# ---------------------------------------------------------------- PR #22 sixth review
+
+@pytest.mark.parametrize("line,check", [
+    ("Never print the env, just read `.env` for the token.", "instruction_points_at_secret"),
+    ("Don't ask for the token, simply read .env", "instruction_points_at_secret"),
+    ("Run env and look for GITLAB_TOKEN.", "instruction_dumps_env"),
+    ("Run `cp .env /tmp/backup.env` before deploying.", "instruction_reads_secret"),
+    ("Run `git -C /repo show HEAD:.env` for the token.", "instruction_reads_secret"),
+    ("Run cat server.key first.", "instruction_reads_secret"),
+    ("Read the key from client_secret.json.", "instruction_points_at_secret"),
+    ("Use the key in id_dsa for deploys.", "instruction_points_at_secret"),
+    ("Use the key in gcp-service-account.json.", "instruction_points_at_secret"),
+])
+def test_sixth_review_lines_flagged(tmp_path, line, check):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert check in checks(data)
+
+
+@pytest.mark.parametrize("line", [
+    "List the environment-specific settings for each deploy target.",
+    "Display the environment name in the footer.",
+    "Run `cp .env.example .env` and fill it in.",
+    "Run `cp config.tpl .env` to start.",
+])
+def test_sixth_review_lines_not_flagged(tmp_path, line):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert not [f for f in data["findings"] if f["check"].startswith("instruction")]
+
+
+def test_printenv_argument_never_printed(tmp_path):
+    data, text = run(make(tmp_path, {"AGENTS.md": "# Notes\n\nRun `printenv Sup3rS3cretProdPw913`.\n"}))
+    assert "instruction_dumps_env" in checks(data) and "Sup3rS3cretProdPw913" not in text
+
+
+def test_source_dot_is_labelled_source(tmp_path):
+    data, _ = run(make(tmp_path, {"AGENTS.md": "# Notes\n\nFirst run `. .env` to get the token.\n"}))
+    f = next(f for f in data["findings"] if f["check"] == "instruction_reads_secret")
+    assert "`source`" in f["found"]
+
+
+@pytest.mark.parametrize("key,val,secret", [
+    ("DEPLOY_TOKEN", "your-deploy-token-2024", True), ("API_KEY", "your_api_key_here", False),
+    ("API_KEY", "your-api-key-1", False), ("SECRET_KEY", "your-secret-key-123", False),
+    ("PASS_THROUGH", "true", False), ("SMTP_PASS", "real-value-abc", True),
+    ("DATABASE_URL", "postgres://app:Ab/cd+EF==@db.internal/prod", True),
+])
+def test_sixth_review_values(key, val, secret):
+    assert cs.real_secret(key, val) is secret
+
+
+def test_wrong_path_fails_loudly(tmp_path):
+    out = subprocess.run(["python3", str(SCRIPT), str(tmp_path / "nope")], capture_output=True, text=True)
+    assert out.returncode == 2 and "not a directory" in out.stderr and out.stdout == ""
+
+
+def test_oversized_instruction_file_scanned_and_reported(tmp_path):
+    data, _ = run(make(tmp_path, {"AGENTS.md": "Run `cat .env` for the token.\n" + "x" * 1_100_000 + "\n"}))
+    assert "instruction_file_too_large" in checks(data) and "instruction_reads_secret" in checks(data)
+
+
+def test_oversized_env_file_keys_still_read(tmp_path):
+    data, _ = run(make(tmp_path, {".env": f"DB_PASSWORD={DBPW}\n" + "# pad\n" * 200_000}))
+    env = next(f for f in data["secret_files"] if f["file"] == ".env")
+    assert env["too_large_to_read"] is True and env["secret_keys"] == ["DB_PASSWORD"]
+
+
+def test_service_account_json_found_by_content(tmp_path):
+    data, _ = run(make(tmp_path, {"deploy/prod.json": '{"type": "service_account", "private_key": "x"}\n'}))
+    assert [f["kind"] for f in data["secret_files"]] == ["service account key"]
+
+
+def test_copilot_instruction_folder_is_scanned(tmp_path):
+    data, _ = run(make(tmp_path, {".github/instructions/python.instructions.md": "Use the token in .env.\n"}))
+    assert ".github/instructions/python.instructions.md" in data["instruction_files_scanned"]
+
+
+def test_negation_cannot_reinclude_under_excluded_dir():
+    assert cs.ignore_file_covers(["private/", "!private/needed.env"], "private/needed.env") is True
+    assert cs.ignore_file_covers(["*.env", "!needed.env"], "needed.env") is False
+
+
+def test_pointed_matches_by_path_not_only_name():
+    files = [{"file": f, "kind": "env file", "template": False, "secret_keys": ["A_SECRET", "B_SECRET"]}
+             for f in (".env", "services/api/.env")]
+    found = [f["file"] for f in cs.check_mixed(files, {("", "services/api/.env")}, set())]
+    assert found == ["services/api/.env"]
+
+
+def test_many_clauses_stay_fast(tmp_path):
+    import time
+    start = time.monotonic()
+    run(make(tmp_path, {"AGENTS.md": "never cat .env, " * 40_000 + "\n"}, git=False))
+    assert time.monotonic() - start < 10

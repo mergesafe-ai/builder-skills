@@ -13,7 +13,8 @@ Checks:
   1. secret files (.env, keys, credential files): tracked by git? gitignored?
   2. agent read access per tool, through each tool's documented setting
      (Claude Code permissions.deny, Cursor .cursorignore, Gemini CLI
-     .geminiignore; Codex and Copilot are reported, see not_checked)
+     .geminiignore, Codex permission profiles in the project and user config;
+     Copilot is reported only, see not_checked)
   3. agent instruction files that point the agent at a secret file, or tell
      it to print secrets or the environment
   4. one secret file mixing a token the agent's task needs with other secrets
@@ -24,6 +25,8 @@ Usage:
 
 from __future__ import annotations
 
+import bisect
+import functools
 import json
 import os
 import re
@@ -52,14 +55,14 @@ TOKEN_SHAPES = [
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     # Any case (POSTGRES://). The scheme is capped at 32 characters, so a long run without :// stays linear.
-    ("password in URL", r"(?i:[a-z][a-z0-9+.-]{0,31})://[^/\s:@]*:[^/\s@]+@"),
+    ("password in URL", r"(?i:[a-z][a-z0-9+.-]{0,31})://[^/\s:@]*:[^\s@]+@"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?:{p})" for _, p in TOKEN_SHAPES))
 LONG_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{24,}")
 
 # A key name is secret when one of its _-separated parts is a secret word, so AUTHOR_NAME, KEYBOARD_LAYOUT,
 # TOKENIZER_MODEL and NEXTAUTH_URL are not. AUTH counts only as the last part (GITHUB_AUTH, not AUTH_PROVIDER).
-SECRET_PARTS = {"KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD", "PWD", "PASS",
+SECRET_PARTS = {"KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD", "PWD",
                 "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "DSN", "PAT", "APIKEY", "ACCESSKEY", "SECRETKEY",
                 "PRIVATEKEY", "AUTHTOKEN", "ACCESSTOKEN", "CLIENTSECRET"}
 # Names that are secret as a whole or as an ending: POSTGRES_DATABASE_URL, AZURE_STORAGE_CONNECTION_STRING.
@@ -72,7 +75,8 @@ def secret_name(key: str) -> bool:
     hits = {x for x in parts if x in SECRET_PARTS}
     if hits and hits <= {"KEY", "KEYS"} and {"PUBLIC", "PUBLISHABLE", "PUB"} & set(parts):
         return False  # SSH_PUBLIC_KEY, STRIPE_PUBLISHABLE_KEY: meant to be shared
-    return k.endswith(SECRET_KEY_ENDINGS) or bool(hits) or parts[-1:] == ["AUTH"]
+    # AUTH and PASS count only as the last part: GITHUB_AUTH and SMTP_PASS, not AUTH_PROVIDER or PASS_THROUGH.
+    return k.endswith(SECRET_KEY_ENDINGS) or bool(hits) or parts[-1:] in (["AUTH"], ["PASS"])
 
 
 # Tokens an agent typically needs for a coding task (review, CI, issues). The service name must be a whole part:
@@ -81,7 +85,9 @@ TASK_TOKEN_NAME = re.compile(r"^(?:GITLAB|GL|GITHUB|GH|BITBUCKET|CI|CIRCLECI|CIR
                              r"NETLIFY)(?:_[A-Z0-9]+)*_(?:TOKEN|KEY|PAT)$", re.I)
 PLACEHOLDER = re.compile(r"^$|^(changeme|change_me|change-me|replace_?me|todo|tbd|none|null|nil|xxx+|\*+|\.\.\.|"
                          r"dummy|example|sample|placeholder|secret|password|token|key|test|foo|bar|"
-                         r"your[-_ ][a-z_ -]*[0-9]*|[a-z_ -]*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
+                         r"your(?:[-_ ](?:own|api|secret|secrets|key|keys|token|password|pass|access|auth|app|client|value|here|user|"
+                         r"username|name|id|email|account|project|private|public|db|database|github|gitlab|slack|"
+                         r"stripe|openai|aws|google))+[-_ ]?[0-9]{0,3}|[a-z_ -]*[-_ ]here|<.*>|\{\{.*\}\}|\$\{.*\}|\$[A-Z_]+|.*example\.com.*)$", re.I)
 
 
 def finding(check, file, line, found, fix, tool=None):
@@ -92,12 +98,19 @@ def finding(check, file, line, found, fix, tool=None):
 
 
 def read(path: Path) -> str:
+    """The file's text, cut to its first MAX_BYTES; empty if it can't be read."""
     try:
-        if path.stat().st_size > MAX_BYTES:
-            return ""
-        return path.read_text(errors="replace")
+        with open(path, "rb") as fh:
+            return fh.read(MAX_BYTES).decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def too_large(path: Path) -> bool:
+    try:
+        return path.stat().st_size > MAX_BYTES
+    except OSError:
+        return False
 
 
 def redact(text: str) -> str:
@@ -154,7 +167,7 @@ def _glob_to_regex(pat: str) -> str:
 BAD_PATTERNS: set[str] = set()
 
 
-def gi_match(pattern: str, rel: str, anchored: bool | None = None) -> bool:
+def gi_match(pattern: str, rel: str, anchored: bool | None = None, parents_only: bool = False) -> bool:
     """Does one gitignore-style pattern match the file at rel (posix, relative)?"""
     pat = pattern.strip()
     if not pat:
@@ -173,7 +186,7 @@ def gi_match(pattern: str, rel: str, anchored: bool | None = None) -> bool:
     parts = rel.split("/")
     # A pattern matches the file itself, or any directory above it.
     candidates = ["/".join(parts[:n]) for n in range(1, len(parts) + 1)]
-    if dir_only:
+    if dir_only or parents_only:
         candidates = candidates[:-1]
     for c in candidates:
         if anchored:
@@ -185,25 +198,33 @@ def gi_match(pattern: str, rel: str, anchored: bool | None = None) -> bool:
 
 
 def ignore_file_covers(lines: list[str], rel: str) -> bool:
-    covered = False
+    covered = parent_out = False
     for raw in lines:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         if line.startswith("!"):
-            if gi_match(line[1:], rel):
+            # As in git, a file can't be re-included when a directory above it is excluded.
+            if gi_match(line[1:], rel) and not parent_out:
                 covered = False
         elif gi_match(line, rel):
             covered = True
+            parent_out = parent_out or gi_match(line, rel, parents_only=True)
     return covered
 
 
 # ---------------------------------------------------------------- git
 
+GIT_TIMEOUTS: list[str] = []
+
+
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess | None:
     try:
-        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        GIT_TIMEOUTS.append(next((a for a in args if not a.startswith("-") and "=" not in a), "git"))
+        return None
+    except OSError:
         return None
 
 
@@ -288,7 +309,7 @@ def classify(rel: Path, text_of) -> dict | None:
         return {"kind": "key store"}
     if low == "credentials.json" or low == "client_secret.json" or low.startswith("client_secret_"):
         return {"kind": "credentials file"}
-    if low.endswith(".json") and ("service" in low or "account" in low or "key" in low or "cred" in low):
+    if low.endswith(".json"):
         t = text_of()
         if '"service_account"' in t and '"private_key"' in t:
             return {"kind": "service account key"}
@@ -623,11 +644,15 @@ def copilot_in_use(repo: Path) -> bool:
 
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md", "skill.md", "agent.md"}
-SECRET_REF = re.compile(r"(?<![\w-])([\w-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|"
-                        r"\.npmrc|\.pypirc|\.netrc|\.git-credentials|service[-_]account[\w-]*\.json)(?![\w-])", re.I)
+# Secret-file names as instructions write them: the same kinds classify() reports.
+SECRET_FILE_NAMES = (r"[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|client_secret[\w-]*\.json|"
+                     r"[\w-]*service[-_]account[\w-]*\.json|id_(?:rsa|dsa|ecdsa|ed25519|xmss)(?:_sk)?|"
+                     r"[\w-]+\.(?:pem|key|p12|pfx|jks|keystore|tfstate)|\.npmrc|\.pypirc|_?netrc|\.netrc|"
+                     r"\.git-credentials|\.aws/credentials")
+SECRET_REF = re.compile(rf"(?<![\w-])({SECRET_FILE_NAMES})(?![\w-])", re.I)
 # In prose, `process.env` / `process.env.TOKEN` / `import.meta.env.KEY` is the JavaScript object, not a file.
 # Only references are excused; a command on it (`cat process.env`) is still flagged.
-NOT_FILES = re.compile(r"^(process|meta)\.env(\.[A-Za-z_]\w*)?$", re.I)
+NOT_FILES = re.compile(r"^(process|import\.meta|meta)\.env(\.[A-Za-z_]\w*)?$", re.I)
 
 
 def code_ref(line: str, r: re.Match) -> bool:
@@ -635,22 +660,30 @@ def code_ref(line: str, r: re.Match) -> bool:
     name = r.group(1)
     if not NOT_FILES.match(name):
         return False
-    return name.lower().startswith("process") or line[:r.start()].lower().endswith("import.")
+    low = name.lower()
+    return low.startswith(("process", "import.meta")) or line[:r.start()].lower().endswith("import.")
 USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|source|cat|print|echo|show|take|"
                       r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
                          r"api[ _-]?key|pat)\b", re.I)
-_SECRET_FILE = r"(?P<file>[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|\.npmrc|\.pypirc|\.netrc|\.git-credentials)(?![\w-])"
+_SECRET_FILE = rf"(?P<file>{SECRET_FILE_NAMES})(?![\w-])"
 READERS = (r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|"
            r"dotenv|python3?|node|ruby|perl|php|deno|bun|git")
-# Commands that create, move or list a file without printing what is in it ("`cp .env.example .env`").
-NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "stat"}
-# git prints a file's contents only with some subcommands (`git show HEAD:.env`), not `git rm --cached .env`.
-GIT_PRINTS = re.compile(r"\bgit\s+(?:-\S+\s+)*(show|cat-file|diff|log|grep|blame|archive)\b", re.I)
+# Commands that create, list or delete a file without reading what is in it.
+NOT_READERS = {"touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "stat"}
+# Copies read their source: `cp .env /tmp/x` copies the secrets, `cp .env.example .env` does not.
+COPIERS = {"cp", "mv", "scp", "rsync", "install"}
+# git prints a file's contents only with some subcommands (`git -C repo show HEAD:.env`), not `git rm --cached .env`.
+GIT_PRINTS = re.compile(r"\bgit\s+(?:-[Cc]\s+\S+\s+|--?[\w-]+(?:=\S+)?\s+)*(show|cat-file|diff|log|grep|blame|archive)\b",
+                        re.I)
 
 
 def not_reading(m: re.Match) -> bool:
-    verb = cmd_parts(m)[0].lower()
+    verb, target = cmd_parts(m)
+    verb = verb.lower()
+    if verb in COPIERS:
+        args = [a for a in m.group(0).strip("`").split()[1:] if not a.startswith("-")]
+        return not (args and args[0].strip("`'\"").endswith(target))  # only the first argument is read
     return verb in NOT_READERS or (verb == "git" and not GIT_PRINTS.search(m.group(0)))
 COMMAND_ON_SECRET = re.compile(
     # A known file reader anywhere on the line,
@@ -662,25 +695,35 @@ COMMAND_ON_SECRET = re.compile(
     + _SECRET_FILE.replace("?P<file>", "?P<file2>")
     # or the shell's `. .env`.
     + r"|(?:^|[\s`;&|(])(?P<dot>\.)\s+\S*?(?P<file3>\.env(?:\.[\w-]+)*)(?![\w-])", re.I)
-ENV_DUMP = re.compile(r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(?P<b>env|printenv)\s*$|"
-                      r"\b(?P<c>printenv)\b|\b(?P<d>print|dump|show|list|output|echo|display)\b[^.;\n]{0,30}\b(the\s+)?"
-                      r"(shell\s+)?environment(\s+variables)?\b|\b(?P<e>echo)\s+\"?\$\{?(?P<var>[A-Z_]*(TOKEN|KEY|SECRET|PASSWORD)[A-Z_]*)",
-                      re.I | re.M)
+ENV_DUMP = re.compile(
+    r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^\s*(?:\$\s*)?(?P<b>env|printenv)\s*$|"
+    r"\b(?P<c>printenv)\b|"
+    # "run env and look for the token": env as a command in prose.
+    r"\b(?:run|execute|type|call)\s+(?P<f>env)\b(?=\s*(?:$|[.,;:!?)]|(?:and|then|to|or|first|again|if)\b))|"
+    # "print the (shell) environment (variables)": environment as the whole object, not "environment name".
+    r"\b(?P<d>print|dump|show|list|output|echo|display)\b[^.;\n]{0,30}\b(?:the\s+)?(?:shell\s+)?environment"
+    r"(?:\s+variables)?(?=\s*(?:$|[.,;:!?)`]|(?:and|to|or|if|when|so|then|into|in|for|first)\b))|"
+    r"\b(?P<e>echo)\s+\"?\$\{?(?P<var>[A-Z_]*(TOKEN|KEY|SECRET|PASSWORD)[A-Z_]*)",
+    re.I | re.M)
 
 
 NEGATED = re.compile(r"\b(never|don't|do not|must not|mustn't|should not|shouldn't|not allowed to|avoid)\b", re.I)
 
 
-# "and" ends a clause too: "Never print secrets and run `cat .env`" still tells the agent to read .env.
-CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|,\s*(?:but|then|and then|instead)\b|\bbut\b|\binstead\b|\band\b",
-                          re.I)
+# A forbidding word guards only its own clause. Clauses end at sentence punctuation, commas, and joiners:
+# "Never print secrets and run `cat .env`", "Never print the env, just read .env" still say to read .env.
+CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|,|\b(?:but|instead|and|just|simply|only)\b", re.I)
+
+
+@functools.lru_cache(maxsize=64)
+def _breaks(line: str) -> list[int]:
+    return [b.end() for b in CLAUSE_BREAK.finditer(line)]
 
 
 def clause_start(line: str, pos: int) -> int:
-    start = 0
-    for b in CLAUSE_BREAK.finditer(line, 0, pos):
-        start = b.end()
-    return start
+    ends = _breaks(line)
+    i = bisect.bisect_right(ends, pos) - 1
+    return ends[i] if i >= 0 else 0
 
 
 def negated(line: str, m: re.Match) -> bool:
@@ -702,10 +745,10 @@ def cmd_parts(m: re.Match) -> tuple[str, str]:
     return m.group("cmd"), m.group("file")
 
 
-KNOWN_FILES = {".env", ".envrc", "credentials.json", "id_rsa", "id_ed25519", ".npmrc", ".pypirc", ".netrc",
-               ".git-credentials"}
+KNOWN_FILES = {".env", ".envrc", "credentials.json", "client_secret.json", "id_rsa", "id_dsa", "id_ecdsa",
+               "id_ed25519", "id_xmss", ".npmrc", ".pypirc", ".netrc", "_netrc", ".git-credentials", "credentials"}
 KNOWN_ENV_SUFFIXES = {"local", "development", "dev", "production", "prod", "staging", "stage", "test", "ci", "preview"}
-KNOWN_VERBS = set(READERS.split("|")) | {"python", "python3", "git", "."}
+KNOWN_VERBS = set(READERS.split("|")) | {"python", "python3", "git"} | COPIERS
 
 
 def file_label(name: str) -> str:
@@ -715,12 +758,15 @@ def file_label(name: str) -> str:
         return base
     if ".env" in base:
         return "an env file"
-    if base.endswith(".pem"):
-        return "a .pem key file"
+    for ext in (".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".tfstate"):
+        if base.endswith(ext):
+            return f"a {ext} file"
     return "a secret file"
 
 
 def verb_label(verb: str) -> str:
+    if verb == ".":
+        return "source"  # the shell's `. .env`
     return verb.lower() if verb.lower() in KNOWN_VERBS else "a command"
 
 
@@ -730,7 +776,11 @@ def dump_label(m: re.Match) -> str:
         return f"echo ${m.group('var')}"
     if m.group("d"):
         return f"{m.group('d').lower()} ... environment"
-    return re.sub(r"\s+", " ", (m.group("a") or m.group("b") or m.group("c")).strip())
+    if m.group("f"):
+        return "env"
+    # Only the command word: never the argument after it (`printenv <anything>`).
+    return re.sub(r"\s+", " ", (m.group("a") or m.group("b") or m.group("c")).strip()).split(" ")[0] \
+        if not (m.group("a") or "").lower().startswith("export") else "export -p"
 
 
 def instruction_files(repo: Path) -> list[Path]:
@@ -750,10 +800,15 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
     """Findings, files scanned, secret key names the files mention, secret file names they point at."""
     out, scanned, keys_named, pointed = [], [], set(), set()
     for rel in instruction_files(repo):
+        p = rel.as_posix()
         text = read(repo / rel)
+        if too_large(repo / rel):
+            out.append(finding("instruction_file_too_large", p, None,
+                               f"the file is over {MAX_BYTES // 1_000_000} MB; only its first {MAX_BYTES // 1_000_000} MB "
+                               "were checked, and the agent may still read the rest",
+                               "check the rest by hand; an instruction file this large is unusual"))
         if not text:
             continue
-        p = rel.as_posix()
         scanned.append(p)
         for n, line in enumerate(text.splitlines(), 1):
             for kind, pattern in TOKEN_SHAPES:
@@ -771,12 +826,12 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
                              or not_reading(m))
             if cmd:
                 verb, target = cmd_parts(cmd)
-                pointed.add(Path(target).name)
+                pointed.add((rel.parent.as_posix(), target))
                 out.append(finding("instruction_reads_secret", p, n,
                                    f"tells the agent to run `{verb_label(verb)}` on {file_label(target)}",
                                    "remove the line; give the agent a task-scoped token instead (SKILL.md, step 5)"))
             elif refs and USE_VERB.search(line) and SECRET_WORD.search(line):
-                pointed.update(Path(r.group(1)).name for r in refs)
+                pointed.update((rel.parent.as_posix(), r.group(1)) for r in refs)
                 out.append(finding("instruction_points_at_secret", p, n,
                                    f"points the agent at {file_label(refs[0].group(1))} for a secret",
                                    "replace with a task-scoped token the user creates (SKILL.md, step 5)"))
@@ -790,7 +845,20 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
 
 # ---------------------------------------------------------------- 4. mixed-purpose files
 
-def check_mixed(files: list[dict], pointed: set[str], keys_named: set[str]) -> list[dict]:
+def is_pointed_at(file: str, pointed: set[tuple[str, str]]) -> bool:
+    """A reference with a path matches that path; a bare name matches the file at the root or next to the
+    instruction file that names it."""
+    for where, ref in pointed:
+        ref = ref.replace("\\", "/").lstrip("./") if "/" in ref or "\\" in ref else ref
+        if "/" in ref:
+            if file == ref or file.endswith("/" + ref):
+                return True
+        elif Path(file).name == ref and str(Path(file).parent) in (".", where):
+            return True
+    return False
+
+
+def check_mixed(files: list[dict], pointed: set[tuple[str, str]], keys_named: set[str]) -> list[dict]:
     out = []
     for f in files:
         if f.get("kind") != "env file" or f.get("template"):
@@ -798,7 +866,7 @@ def check_mixed(files: list[dict], pointed: set[str], keys_named: set[str]) -> l
         keys = f.get("secret_keys") or []
         task = [k for k in keys if k in keys_named or TASK_TOKEN_NAME.search(re.sub(r"[-.]", "_", k))]
         others = [k for k in keys if k not in task]
-        is_pointed = Path(f["file"]).name in pointed
+        is_pointed = is_pointed_at(f["file"], pointed)
         # Mixed: the agent needs one token from this file, and the file holds other secrets too.
         # If the agent is told to read the file but no key is named, it gets every key: two or more is mixed.
         if (task and others) or (is_pointed and not task and len(others) > 1):
@@ -815,6 +883,9 @@ def check_mixed(files: list[dict], pointed: set[str], keys_named: set[str]) -> l
 
 def main(repo_arg: str) -> int:
     repo = Path(repo_arg).resolve()
+    if not repo.is_dir():
+        print(f"check_secrets.py: {repo_arg} is not a directory; give the project folder", file=sys.stderr)
+        return 2
     in_git = is_git(repo)
     files = find_secret_files(repo, in_git)
     secret_names = {k for f in files for k in f.get("secret_keys", [])}
@@ -840,6 +911,11 @@ def main(repo_arg: str) -> int:
                                     "not in a file, so this script cannot see it"}
     findings += instr
     findings += check_mixed(files, pointed, keys_named)
+    if GIT_TIMEOUTS:
+        findings.append(finding("git_check_incomplete", None, None,
+                                f"git timed out ({', '.join(sorted(set(GIT_TIMEOUTS)))}), so tracked, gitignored and "
+                                "history results may be missing", "re-run on a faster disk or check `git log --all -- "
+                                "<file>` by hand for each secret file"))
     for pat in sorted(BAD_PATTERNS):
         findings.append(finding("invalid_pattern", None, None,
                                 f"the ignore or permission pattern `{redact(pat)}` is not a valid glob, so this "
