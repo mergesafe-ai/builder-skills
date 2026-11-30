@@ -459,3 +459,33 @@ def test_codex_user_config_clears_finding(tmp_path):
 def test_codex_bad_shape_reported_not_crash(tmp_path, toml):
     data, _ = run(make(tmp_path, {".codex/config.toml": toml, ".env": LEAKY_ENV}))
     assert "codex_config_invalid" in checks(data) and "codex_read" in checks(data)
+
+
+# ---------------------------------------------------------------- PR #22 third review
+
+@pytest.mark.parametrize("val", ["POSTGRES://app:s3cret@db.internal/x", "1redis://:hunter2@cache:6379/0",
+                                 "postgres://app:Pw-913@db/x"])
+def test_url_password_any_case_or_prefix(val):
+    assert cs.TOKEN_RE.search(val) and "s3cret" not in cs.redact(val) and "hunter2" not in cs.redact(val)
+
+
+@pytest.mark.parametrize("key", ["POSTGRES_DATABASE_URL", "AZURE_STORAGE_CONNECTION_STRING", "DATABASE_URL",
+                                 "REDIS_CONN_STR"])
+def test_prefixed_connection_names_are_secret(key):
+    assert cs.real_secret(key, "real-value-abc") is True
+
+
+def test_circleci_token_is_a_task_token():
+    assert cs.TASK_TOKEN_NAME.search("CIRCLECI_TOKEN")
+
+
+def test_no_codex_folder_no_codex_finding(tmp_path):
+    data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
+    assert "codex_read" not in checks(data) and "codex" not in data["agent_tools"]
+
+
+def test_codex_message_names_missing_config(tmp_path):
+    (tmp_path / ".codex").mkdir()
+    data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
+    msg = next(f["found"] for f in data["findings"] if f["check"] == "codex_read")
+    assert "there is no .codex/config.toml" in msg

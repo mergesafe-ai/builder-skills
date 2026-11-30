@@ -52,8 +52,8 @@ TOKEN_SHAPES = [
     ("Stripe key", r"\b[rs]k_live_[0-9A-Za-z]{16,}"),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
     ("private key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    # The lookbehind starts the scheme only at the start of a run, so a long run without :// is scanned once.
-    ("password in URL", r"(?<![a-z0-9+.-])[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@"),
+    # Any case (POSTGRES://). The scheme is capped at 32 characters, so a long run without :// stays linear.
+    ("password in URL", r"(?i:[a-z][a-z0-9+.-]{0,31})://[^/\s:@]*:[^/\s@]+@"),
 ]
 TOKEN_RE = re.compile("|".join(f"(?:{p})" for _, p in TOKEN_SHAPES))
 LONG_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{24,}")
@@ -63,18 +63,19 @@ LONG_OPAQUE = re.compile(r"[A-Za-z0-9+/_=-]{24,}")
 SECRET_PARTS = {"KEY", "KEYS", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWORDS", "PASSWD", "PWD", "PASS",
                 "PASSPHRASE", "CREDENTIAL", "CREDENTIALS", "DSN", "PAT", "APIKEY", "ACCESSKEY", "SECRETKEY",
                 "PRIVATEKEY", "AUTHTOKEN", "ACCESSTOKEN", "CLIENTSECRET"}
-SECRET_KEY_NAMES = {"DATABASE_URL", "CONNECTION_STRING", "CONN_STR", "CONNECTION_STR"}
+# Names that are secret as a whole or as an ending: POSTGRES_DATABASE_URL, AZURE_STORAGE_CONNECTION_STRING.
+SECRET_KEY_ENDINGS = ("DATABASE_URL", "DB_URL", "CONNECTION_STRING", "CONN_STR", "CONNECTION_STR", "CONN_STRING")
 
 
 def secret_name(key: str) -> bool:
     k = key.upper()
     parts = [x for x in re.split(r"[_.-]", k) if x]
-    return k in SECRET_KEY_NAMES or any(x in SECRET_PARTS for x in parts) or (parts[-1:] == ["AUTH"])
+    return k.endswith(SECRET_KEY_ENDINGS) or any(x in SECRET_PARTS for x in parts) or (parts[-1:] == ["AUTH"])
 
 
 # Tokens an agent typically needs for a coding task (review, CI, issues). The service name must be a whole part:
 # GL_TOKEN and CI_JOB_TOKEN match, GLOBAL_API_KEY and CIPHER_KEY do not.
-TASK_TOKEN_NAME = re.compile(r"^(?:GITLAB|GL|GITHUB|GH|BITBUCKET|CI|JIRA|LINEAR|SENTRY|NPM|PYPI|CODECOV|VERCEL|"
+TASK_TOKEN_NAME = re.compile(r"^(?:GITLAB|GL|GITHUB|GH|BITBUCKET|CI|CIRCLECI|CIRCLE|BUILDKITE|JIRA|LINEAR|SENTRY|NPM|PYPI|CODECOV|VERCEL|"
                              r"NETLIFY)(?:_[A-Z0-9]+)*_(?:TOKEN|KEY|PAT)$", re.I)
 PLACEHOLDER = re.compile(r"^$|^(changeme|change_me|change-me|replace_?me|todo|tbd|none|null|nil|xxx+|\*+|\.\.\.|"
                          r"dummy|example|sample|placeholder|secret|password|token|key|test|foo|bar|"
@@ -591,9 +592,10 @@ def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
         ok = any(gi_match(k, rel, anchored=True) for k in denies)
         status["read_denied"][rel] = ok
         if not ok:
-            out.append(finding("codex_read", rel, None,
-                               "no permission profile in .codex/config.toml or ~/.codex/config.toml denies this "
-                               "file to Codex's sandboxed commands",
+            have = [label for label, path in configs if path.exists()]
+            where = (f"no permission profile in {' or '.join(have)}" if have else
+                     "there is no .codex/config.toml or ~/.codex/config.toml, so no permission profile")
+            out.append(finding("codex_read", rel, None, f"{where} denies this file to Codex's sandboxed commands",
                                f"add `\"**/{Path(rel).name if not Path(rel).name.startswith('.env.') else '.env.*'}\" = \"deny\"` "
                                "to a permission profile (see SKILL.md, Codex)", tool="codex"))
     return out, status
