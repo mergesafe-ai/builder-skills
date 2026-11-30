@@ -1,5 +1,6 @@
 """Tests for skills/handoff/scripts/handoff.py: short ids and finding a handoff by id."""
 
+import json
 import os
 import re
 import subprocess
@@ -145,3 +146,16 @@ def test_hint_first_threshold_is_configurable(tmp_path, monkeypatch):
     monkeypatch.delenv("HANDOFF_HINT_FIRST", raising=False)
     no_env = subprocess.run([sys.executable, str(HINT)], input=payload, capture_output=True, text=True).stdout
     assert no_env == ""  # default is 300k
+
+
+def test_hint_asks_for_a_handoff_only_at_a_clear_cut(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tr = tmp_path / "t.jsonl"
+    tr.write_text('{"type":"assistant","timestamp":"2099-01-01T00:00:00Z","message":{"usage":{"input_tokens":310000}}}\n')
+    payload = '{"transcript_path":"%s","session_id":"s3"}' % tr
+    out = subprocess.run([sys.executable, str(HINT)], input=payload, capture_output=True, text=True).stdout
+    ctx = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "clear cut" in ctx and "mid-task" in ctx
+    assert "natural break" not in ctx
+    skill = (SCRIPT.parents[1] / "SKILL.md").read_text()
+    assert "## Only at a clear cut" in skill  # the section the hint names

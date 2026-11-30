@@ -2,8 +2,8 @@
 """Optional Claude Code hook: remind you to hand off when a session gets large.
 
 Runs on UserPromptSubmit. It reads the real context size from the session
-transcript and shows a one-line note, asking the agent to offer a handoff when
-the task is done:
+transcript and shows a one-line note, asking the agent to offer a handoff only
+at a clear cut, never mid-task:
 - once the context passes FIRST tokens (HANDOFF_HINT_FIRST, default 300000),
   then every STEP more;
 - on a message sent IDLE_MIN or more minutes after the last reply, when the
@@ -95,10 +95,10 @@ def main() -> None:
             "hookEventName": "UserPromptSubmit",
             "additionalContext": (
                 f"[handoff hint] This session's context is ~{k} tokens and is re-read on every message. "
-                "Answer the user's message as usual. Then, if the current task is done or at a natural "
-                "break, follow the handoff skill: if no work is left, its 'When no work is left' section; "
-                "otherwise its 'Write the handoff' steps, ending your reply with the line it specifies. If work is still mid-step, say what must "
-                "finish first and write the handoff once it does."
+                "Answer the user's message as usual. Only if you are at a clear cut (as the handoff skill's "
+                "'Only at a clear cut' section defines it), follow the handoff skill: if no work is left, its "
+                "'When no work is left' section; otherwise its 'Write the handoff' steps, ending your reply with "
+                "the line it specifies. If you are mid-task, say nothing about handoffs and keep working."
             ),
         },
     }))
