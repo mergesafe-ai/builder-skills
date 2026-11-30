@@ -35,8 +35,7 @@ from pathlib import Path
 SKILL_NAME = "keep-secrets-from-agents"
 # Dependency and cache folders. Python virtualenvs are skipped by their pyvenv.cfg, not by name, so a
 # folder called env/, dist/, build/, vendor/ or target/ holding a real .env is still scanned.
-SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".next", ".nuxt", ".tox", ".mypy_cache", ".pytest_cache",
-             ".terraform"}
+SKIP_DIRS = {"node_modules", ".git", "__pycache__", ".next", ".nuxt", ".tox", ".mypy_cache", ".pytest_cache"}
 MAX_BYTES = 1_000_000
 
 TEMPLATE_SUFFIXES = ("example", "sample", "template", "tmpl", "dist", "defaults", "default", "schema", "test.example")
@@ -70,7 +69,10 @@ SECRET_KEY_ENDINGS = ("DATABASE_URL", "DB_URL", "CONNECTION_STRING", "CONN_STR",
 def secret_name(key: str) -> bool:
     k = key.upper()
     parts = [x for x in re.split(r"[_.-]", k) if x]
-    return k.endswith(SECRET_KEY_ENDINGS) or any(x in SECRET_PARTS for x in parts) or (parts[-1:] == ["AUTH"])
+    hits = {x for x in parts if x in SECRET_PARTS}
+    if hits and hits <= {"KEY", "KEYS"} and {"PUBLIC", "PUBLISHABLE", "PUB"} & set(parts):
+        return False  # SSH_PUBLIC_KEY, STRIPE_PUBLISHABLE_KEY: meant to be shared
+    return k.endswith(SECRET_KEY_ENDINGS) or bool(hits) or parts[-1:] == ["AUTH"]
 
 
 # Tokens an agent typically needs for a coding task (review, CI, issues). The service name must be a whole part:
@@ -215,9 +217,12 @@ def tracked_files(repo: Path) -> set[str]:
     return set(r.stdout.split("\0")) - {""} if r and r.returncode == 0 else set()
 
 
-def ever_committed(repo: Path, rel: str) -> bool:
-    r = git(repo, "log", "--all", "--format=%H", "-1", "--", rel)
-    return bool(r and r.returncode == 0 and r.stdout.strip())
+def committed_paths(repo: Path, rels: list[str]) -> set[str]:
+    """Which of these paths were ever committed, in one history walk rather than one per file."""
+    if not rels:
+        return set()
+    r = git(repo, "log", "--all", "--format=", "--name-only", "--", *rels)
+    return {l for l in r.stdout.splitlines() if l} & set(rels) if r and r.returncode == 0 else set()
 
 
 def gitignored(repo: Path, rel: str) -> bool:
@@ -262,8 +267,6 @@ def classify(rel: Path, text_of) -> dict | None:
     name = rel.name
     low = name.lower()
     if low == ".env" or low.startswith(".env.") or low.endswith(".env"):
-        if low in (".envrc",):
-            return None
         pairs = parse_env(text_of())
         secret_keys = [k for k, v in pairs if real_secret(k, v)]
         return {"kind": "env file", "template": is_template(name), "key_names": [k for k, _ in pairs],
@@ -302,6 +305,8 @@ def classify(rel: Path, text_of) -> dict | None:
         return {"kind": "login file"} if re.search(r"\bpassword\s+\S+", text_of()) else None
     if low == ".git-credentials":
         return {"kind": "git credentials"}
+    if low.endswith((".tfstate", ".tfstate.backup")):
+        return {"kind": "terraform state"}
     return None
 
 
@@ -314,13 +319,22 @@ def find_secret_files(repo: Path, in_git: bool) -> list[dict]:
             continue
         p = rel.as_posix()
         info = {"file": p, **info}
+        try:
+            if (repo / rel).stat().st_size > MAX_BYTES:
+                # Still a secret file by its name, so every access check applies; its keys were not read.
+                info["too_large_to_read"] = True
+        except OSError:
+            pass
         if in_git:
             info["tracked"] = p in tracked
             info["gitignored"] = gitignored(repo, p)
-            info["in_git_history"] = info["tracked"] or ever_committed(repo, p)
         else:
             info["tracked"] = info["gitignored"] = info["in_git_history"] = None
         out.append(info)
+    if in_git:
+        past = committed_paths(repo, [f["file"] for f in out if not f["tracked"]])
+        for f in out:
+            f["in_git_history"] = f["tracked"] or f["file"] in past
     return sorted(out, key=lambda f: f["file"])
 
 
@@ -334,10 +348,13 @@ def check_git(files: list[dict], in_git: bool) -> list[dict]:
     for f in files:
         if f.get("template"):
             if f.get("secret_keys"):
+                # Templates are meant to be committed, so tracked/not_ignored don't apply; say if values reached git.
+                in_git_now = bool(f.get("tracked") or f.get("in_git_history"))
                 out.append(finding("template_has_values", f["file"], None,
-                                   f"a template file holds real-looking values for: {', '.join(f['secret_keys'])}",
-                                   "replace each value with a placeholder; if the file is in git, rotate those "
-                                   "secrets"))
+                                   f"a template file holds real-looking values for: {', '.join(f['secret_keys'])}"
+                                   + ("; it is in git, so they are exposed" if in_git_now else ""),
+                                   "replace each value with a placeholder" + ("; rotate those secrets: they are in "
+                                   "git history" if in_git_now else "; if the file was ever shared, rotate them")))
             continue
         if not in_git:
             continue
@@ -350,17 +367,8 @@ def check_git(files: list[dict], in_git: bool) -> list[dict]:
                                "rotate every secret it held; it is still in git history"))
         if not f["gitignored"]:
             out.append(finding("not_ignored", f["file"], None, f"{f['kind']} is not covered by .gitignore",
-                               f"add `{suggest_pattern(f)}` to .gitignore"))
+                               f"add `{claude_pattern(f)}` to .gitignore"))
     return out
-
-
-def suggest_pattern(f: dict) -> str:
-    name = Path(f["file"]).name
-    if f["kind"] == "env file":
-        return ".env" if name == ".env" else (".env.*" if name.startswith(".env.") else name)
-    if name.endswith(".pem"):
-        return "*.pem"
-    return name
 
 
 # ---------------------------------------------------------------- 2. agent read access
@@ -488,13 +496,14 @@ def check_claude(repo: Path, files: list[dict], needed: bool) -> tuple[list, dic
 
 
 def claude_pattern(f: dict) -> str:
+    """The pattern to suggest for a secret file, the same in .gitignore, deny rules and ignore files."""
     name = Path(f["file"]).name
     if f["kind"] == "env file":
-        return ".env" if name == ".env" else ".env.*" if name.startswith(".env.") else name
-    if name.endswith(".pem"):
-        return "*.pem"
-    if name.endswith(".key"):
-        return "*.key"
+        return ".env" if name == ".env" else ".env.*" if name.startswith(".env.") else "*.env" \
+            if name.endswith(".env") else name
+    for ext in (".pem", ".key", ".tfstate"):
+        if name.endswith(ext):
+            return "*" + ext
     return name
 
 
@@ -596,7 +605,7 @@ def check_codex(repo: Path, files: list[dict]) -> tuple[list, dict]:
             where = (f"no permission profile in {' or '.join(have)}" if have else
                      "there is no .codex/config.toml or ~/.codex/config.toml, so no permission profile")
             out.append(finding("codex_read", rel, None, f"{where} denies this file to Codex's sandboxed commands",
-                               f"add `\"**/{Path(rel).name if not Path(rel).name.startswith('.env.') else '.env.*'}\" = \"deny\"` "
+                               f"add `\"**/{claude_pattern({'file': rel, 'kind': 'env file'})}\" = \"deny\"` "
                                "to a permission profile (see SKILL.md, Codex)", tool="codex"))
     return out, status
 
@@ -609,8 +618,10 @@ def copilot_in_use(repo: Path) -> bool:
 
 INSTRUCTION_NAMES = {"agents.md", "claude.md", "claude.local.md", "gemini.md", ".cursorrules", ".windsurfrules",
                      "copilot-instructions.md", "skill.md", "agent.md"}
-SECRET_REF = re.compile(r"(?<![\w-])(\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|"
+SECRET_REF = re.compile(r"(?<![\w.-])([\w-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id_rsa|id_ed25519|[\w-]+\.pem|"
                         r"\.npmrc|\.pypirc|\.netrc|\.git-credentials|service[-_]account[\w-]*\.json)(?![\w-])", re.I)
+# Code that reads variables, not a file: process.env.TOKEN, import.meta.env.KEY.
+NOT_FILES = re.compile(r"^(process|meta|import\.meta)\.env(\.|$)", re.I)
 USE_VERB = re.compile(r"\b(read|reads|reading|use|uses|using|open|load|loads|source|cat|print|echo|show|take|"
                       r"grab|get|fetch|pull|look up|find|copy the|paste|from)\b", re.I)
 SECRET_WORD = re.compile(r"\b(token|tokens|key|keys|secret|secrets|password|passwords|credential|credentials|"
@@ -619,14 +630,21 @@ _SECRET_FILE = r"(?P<file>[\w.-]*\.env(?:\.[\w-]+)*|\.envrc|credentials\.json|id
 READERS = (r"cat|tac|nl|less|more|head|tail|source|bat|type|grep|rg|sed|awk|cut|sort|strings|od|xxd|hexdump|base64|"
            r"dotenv|python3?|node|ruby|perl|php|deno|bun")
 # Commands that create, move or list a file without printing what is in it ("`cp .env.example .env`").
-NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "git", "stat"}
+NOT_READERS = {"cp", "mv", "touch", "rm", "ls", "chmod", "chown", "mkdir", "ln", "echo", "printf", "stat"}
+# git prints a file's contents only with some subcommands (`git show HEAD:.env`), not `git rm --cached .env`.
+GIT_PRINTS = re.compile(r"\bgit\s+(?:-\S+\s+)*(show|cat-file|diff|log|grep|blame|archive)\b", re.I)
+
+
+def not_reading(m: re.Match) -> bool:
+    verb = cmd_parts(m)[0].lower()
+    return verb in NOT_READERS or (verb == "git" and not GIT_PRINTS.search(m.group(0)))
 COMMAND_ON_SECRET = re.compile(
     # A known file reader anywhere on the line,
     # up to 8 arguments, then the file, perhaps quoted or with a path: cat `.env`, cat ./config/prod.env.
     # (Bounded so a long line of reader words cannot make the scan quadratic.)
-    rf"\b(?P<cmd>{READERS})\s+(?:[^\s;&|]+\s+){{0,8}}?[`'\"]?(?:[^\s`'\";&|]*/)?" + _SECRET_FILE
+    rf"\b(?P<cmd>{READERS})\s+(?:[^\s;&|]+\s+){{0,8}}?[`'\"]?(?:[^\s`'\";&|]*[/:])?" + _SECRET_FILE
     # any command inside backticks whose arguments name a secret file,
-    + r"|`(?P<cmd2>[a-z][\w.-]*)\s+(?:[^\s`]+\s+){0,8}?['\"]?(?:[^\s`'\"]*/)?"
+    + r"|`(?P<cmd2>[a-z][\w.-]*)\s+(?:[^\s`]+\s+){0,8}?['\"]?(?:[^\s`'\"]*[/:])?"  # a path, or git's REV:path
     + _SECRET_FILE.replace("?P<file>", "?P<file2>")
     # or the shell's `. .env`.
     + r"|(?:^|[\s`;&|(])(?P<dot>\.)\s+\S*?(?P<file3>\.env(?:\.[\w-]+)*)(?![\w-])", re.I)
@@ -639,7 +657,9 @@ ENV_DUMP = re.compile(r"`\s*(?P<a>env|printenv(?:\s+\w+)?|export\s+-p|set)\s*`|^
 NEGATED = re.compile(r"\b(never|don't|do not|must not|mustn't|should not|shouldn't|not allowed to|avoid)\b", re.I)
 
 
-CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|,\s*(?:but|then|and then|instead)\b|\bbut\b|\binstead\b", re.I)
+# "and" ends a clause too: "Never print secrets and run `cat .env`" still tells the agent to read .env.
+CLAUSE_BREAK = re.compile(r"[.;!?](?=\s|$)|,\s*(?:but|then|and then|instead)\b|\bbut\b|\binstead\b|\band\b",
+                          re.I)
 
 
 def clause_start(line: str, pos: int) -> int:
@@ -666,6 +686,28 @@ def cmd_parts(m: re.Match) -> tuple[str, str]:
     if m.group("cmd2"):
         return m.group("cmd2"), m.group("file2")
     return m.group("cmd"), m.group("file")
+
+
+KNOWN_FILES = {".env", ".envrc", "credentials.json", "id_rsa", "id_ed25519", ".npmrc", ".pypirc", ".netrc",
+               ".git-credentials"}
+KNOWN_ENV_SUFFIXES = {"local", "development", "dev", "production", "prod", "staging", "stage", "test", "ci", "preview"}
+KNOWN_VERBS = set(READERS.split("|")) | {"python", "python3", "git", "."}
+
+
+def file_label(name: str) -> str:
+    """A captured file name can hold anything (`.env.glpat-...`): print it only if it is a well-known name."""
+    base = Path(name).name.lower()
+    if base in KNOWN_FILES or (base.startswith(".env.") and base[5:] in KNOWN_ENV_SUFFIXES):
+        return base
+    if ".env" in base:
+        return "an env file"
+    if base.endswith(".pem"):
+        return "a .pem key file"
+    return "a secret file"
+
+
+def verb_label(verb: str) -> str:
+    return verb.lower() if verb.lower() in KNOWN_VERBS else "a command"
 
 
 def dump_label(m: re.Match) -> str:
@@ -709,19 +751,20 @@ def check_instructions(repo: Path, secret_names: set[str]) -> tuple[list, list[s
             for k in secret_names:
                 if re.search(rf"\b{re.escape(k)}\b", line):
                     keys_named.add(k)
-            refs = [r for r in SECRET_REF.finditer(line) if not is_template(r.group(1)) and not negated(line, r)]
+            refs = [r for r in SECRET_REF.finditer(line) if not is_template(r.group(1)) and not negated(line, r)
+                    and not NOT_FILES.match(r.group(1))]
             cmd = first_live(COMMAND_ON_SECRET.finditer(line), line, lambda m: is_template(cmd_parts(m)[1])
-                             or cmd_parts(m)[0].lower() in NOT_READERS)
+                             or not_reading(m) or bool(NOT_FILES.match(cmd_parts(m)[1])))
             if cmd:
                 verb, target = cmd_parts(cmd)
                 pointed.add(Path(target).name)
                 out.append(finding("instruction_reads_secret", p, n,
-                                   f"tells the agent to run `{verb}` on the secret file {target}",
+                                   f"tells the agent to run `{verb_label(verb)}` on {file_label(target)}",
                                    "remove the line; give the agent a task-scoped token instead (SKILL.md, step 5)"))
             elif refs and USE_VERB.search(line) and SECRET_WORD.search(line):
                 pointed.update(Path(r.group(1)).name for r in refs)
                 out.append(finding("instruction_points_at_secret", p, n,
-                                   f"points the agent at {refs[0].group(1)} for a secret",
+                                   f"points the agent at {file_label(refs[0].group(1))} for a secret",
                                    "replace with a task-scoped token the user creates (SKILL.md, step 5)"))
             dump = first_live(ENV_DUMP.finditer(line), line)
             if dump:
@@ -739,7 +782,7 @@ def check_mixed(files: list[dict], pointed: set[str], keys_named: set[str]) -> l
         if f.get("kind") != "env file" or f.get("template"):
             continue
         keys = f.get("secret_keys") or []
-        task = [k for k in keys if k in keys_named or TASK_TOKEN_NAME.search(k)]
+        task = [k for k in keys if k in keys_named or TASK_TOKEN_NAME.search(re.sub(r"[-.]", "_", k))]
         others = [k for k in keys if k not in task]
         is_pointed = Path(f["file"]).name in pointed
         # Mixed: the agent needs one token from this file, and the file holds other secrets too.
@@ -775,7 +818,7 @@ def main(repo_arg: str) -> int:
     if gemini_in_use(repo):
         g, tools["gemini_cli"] = check_gemini(repo, files)
         findings += g
-    if (repo / ".codex").exists():
+    if (repo / ".codex").exists() or codex_user_config().exists():  # Codex set up for this project or this user
         c, tools["codex"] = check_codex(repo, files)
         findings += c
     if copilot_in_use(repo) and guarded:

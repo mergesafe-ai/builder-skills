@@ -199,7 +199,7 @@ mkdir -p ~/.claude/skills
 cp -r builder-skills/skills/keep-secrets-from-agents ~/.claude/skills/keep-secrets-from-agents
 ```
 
-- Reads the project only, not your user-level settings or the Copilot settings on GitHub.
+- Reads the project, plus your `~/.codex/config.toml` for Codex; not your other user-level settings or the Copilot settings on GitHub.
 - Deny rules and ignore files stop an agent's own file tools, not every program it can run in a shell. For a hard boundary, run the agent in a sandbox or container without production credentials.
 
 ## Contributing

@@ -489,3 +489,124 @@ def test_codex_message_names_missing_config(tmp_path):
     data, _ = run(make(tmp_path, {".env": LEAKY_ENV}))
     msg = next(f["found"] for f in data["findings"] if f["check"] == "codex_read")
     assert "there is no .codex/config.toml" in msg
+
+
+# ---------------------------------------------------------------- PR #22 fourth review
+
+@pytest.mark.parametrize("line,leak", [
+    ("Use .env.glpat-review-token-0001 for the review token.", "glpat-review-token-0001"),
+    ("Run `cat sk-live-abc123def456.env` first.", "sk-live-abc123def456"),
+    ("Run `glpatxyz789secret .env` to get the token.", "glpatxyz789secret"),
+])
+def test_finding_text_never_echoes_captured_names(tmp_path, line, leak):
+    data, text = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert [f for f in data["findings"] if f["check"].startswith("instruction")]
+    assert leak not in text
+
+
+def test_never_prints_a_value_from_any_file_kind(tmp_path):
+    vals = {k: f"Zq{k}Val{n:03d}x" for n, k in enumerate(
+        ["creds", "sa", "pypi", "netrc", "gitcred", "ssh", "aws", "tf", "rules", "npm", "envrc"])}
+    files = {
+        "credentials.json": f'{{"token": "{vals["creds"]}"}}\n',
+        "gcp-service-account.json": f'{{"type": "service_account", "private_key": "{vals["sa"]}"}}\n',
+        ".pypirc": f"[pypi]\npassword = {vals['pypi']}\n",
+        ".netrc": f"machine x login u password {vals['netrc']}\n",
+        ".git-credentials": f"https://u:{vals['gitcred']}@github.com\n",
+        ".ssh/id_rsa": f"-----BEGIN OPENSSH PRIVATE KEY-----\n{vals['ssh']}\n",
+        ".aws/credentials": f"[default]\naws_secret_access_key = {vals['aws']}\n",
+        "infra/terraform.tfstate": f'{{"password": "{vals["tf"]}"}}\n',
+        ".cursorrules": f"Use the token {vals['rules']} from .env for the API.\n",
+        ".npmrc": f"//r/:_authToken={vals['npm']}\n",
+        ".envrc": f"export DB_PASSWORD={vals['envrc']}\n",
+    }
+    data, text = run(make(tmp_path, files))
+    for v in vals.values():
+        assert v not in text
+    kinds = {f["kind"] for f in data["secret_files"]}
+    assert {"credentials file", "service account key", "package registry token", "login file", "git credentials",
+            "ssh private key", "cloud credentials", "terraform state", "env file"} <= kinds
+
+
+def test_codex_checked_from_user_config_alone(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    make(root, {".env": LEAKY_ENV})
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "config.toml").write_text("model = 'x'\n")
+    assert "codex_read" in checks(run(root, home)[0])
+    (home / "config.toml").write_text('default_permissions = "p"\n[permissions.p.filesystem.":workspace_roots"]\n'
+                                      '"**/.env" = "deny"\n"**/.env.*" = "deny"\n"**/*.env" = "deny"\n')
+    assert "codex_read" not in checks(run(root, home)[0])
+
+
+def test_skill_codex_recipe_covers_every_env_name(tmp_path):
+    """The SKILL.md recipe, applied as written, must clear codex_read for .env, .env.* and *.env files."""
+    text = (SKILL / "SKILL.md").read_text()
+    recipe = text.split("```toml", 1)[1].split("```", 1)[0]
+    root = tmp_path / "repo"
+    root.mkdir()
+    make(root, {".env": LEAKY_ENV, ".env.production": LEAKY_ENV, "config/prod.env": LEAKY_ENV})
+    home = tmp_path / "codex-home"
+    home.mkdir()
+    (home / "config.toml").write_text(recipe)
+    assert "codex_read" not in checks(run(root, home)[0])
+
+
+@pytest.mark.parametrize("key,secret", [("SSH_PUBLIC_KEY", False), ("STRIPE_PUBLISHABLE_KEY", False),
+                                        ("PUBLIC_KEY", False), ("PUBLIC_SECRET_TOKEN", True)])
+def test_public_keys_are_not_secrets(key, secret):
+    assert cs.real_secret(key, "real-value-abc") is secret
+
+
+@pytest.mark.parametrize("line,check", [
+    ("Never ask the user for secrets and then run `cat .env`.", "instruction_reads_secret"),
+    ("Never log secrets and run `cat .env`.", "instruction_reads_secret"),
+    ("Don't print secrets and read .env for the token.", "instruction_points_at_secret"),
+    ("Use the GitLab token in config/prod.env to post comments.", "instruction_points_at_secret"),
+    ("Run `git show HEAD:.env` to get the token.", "instruction_reads_secret"),
+])
+def test_fourth_review_lines_flagged(tmp_path, line, check):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert check in checks(data)
+
+
+@pytest.mark.parametrize("line", [
+    "Run `git rm --cached .env` and add it to .gitignore.",
+    "Use process.env.GITLAB_TOKEN for the API token.",
+    "Read the key from import.meta.env.VITE_KEY in the client.",
+])
+def test_fourth_review_lines_not_flagged(tmp_path, line):
+    data, _ = run(make(tmp_path, {"AGENTS.md": f"# Notes\n\n{line}\n"}))
+    assert not [f for f in data["findings"] if f["check"].startswith("instruction")]
+
+
+def test_hyphenated_task_token_makes_file_mixed():
+    files = [{"file": ".env", "kind": "env file", "template": False, "secret_keys": ["GITLAB-TOKEN", "DB_PASSWORD"]}]
+    assert [f["check"] for f in cs.check_mixed(files, set(), set())] == ["mixed_secret_file"]
+
+
+def test_template_in_git_says_exposed(tmp_path):
+    data, _ = run(make(tmp_path, {".env.example": f"DB_PASSWORD={DBPW}\n"}))
+    f = next(f for f in data["findings"] if f["check"] == "template_has_values")
+    assert "in git" in f["found"] and "rotate" in f["fix"]
+
+
+def test_oversized_secret_file_still_guarded(tmp_path, monkeypatch):
+    data, _ = run(make(tmp_path, {".env": "A=1\n" * 300_000}))
+    env = next(f for f in data["secret_files"] if f["file"] == ".env")
+    assert env.get("too_large_to_read") is True and "claude_read" in checks(data)
+
+
+def test_one_gitignore_pattern_per_file():
+    f = {"file": "certs/server.key", "kind": "private key"}
+    assert cs.claude_pattern(f) == "*.key"
+
+
+def test_history_found_in_one_pass(tmp_path):
+    make(tmp_path, {".env": LEAKY_ENV, "a/.env.local": LEAKY_ENV, "x.txt": "x"})
+    subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "a"], cwd=tmp_path, check=True)
+    subprocess.run(["git", "rm", "-q", "--cached", ".env", "a/.env.local"], cwd=tmp_path, check=True)
+    data, _ = run(tmp_path)
+    assert {f["file"] for f in data["findings"] if f["check"] == "in_history"} == {".env", "a/.env.local"}

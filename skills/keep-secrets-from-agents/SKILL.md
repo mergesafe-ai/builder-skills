@@ -45,7 +45,7 @@ Words used below:
 
 1. From the project root, run `python3 <skill-dir>/scripts/check_secrets.py .`
    It prints JSON: the secret files it found (with key names, never values), whether each is in git and gitignored, what each agent tool blocks, and a list of `findings`. It reads files but changes nothing and uses no network.
-2. If `findings` is empty, tell the user the project's own files already cover it: name the checks that passed (secret files gitignored and untracked, Claude Code deny rules cover them and block `env` and `printenv`, any other tool found, no instruction points at a secret), suggest the shell variable from step 4 (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), pass on the limits in "What this can't stop", and stop. Change nothing.
+2. If `findings` is empty, tell the user the project's own files already cover it: name the checks that passed (secret files gitignored and untracked, only if the output's `git` is `true`; when it is `false`, say the git checks did not run because the project is not a git repository; Claude Code deny rules cover them and block `env` and `printenv`, any other tool found, no instruction points at a secret), suggest the shell variable from step 4 (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`), pass on the limits in "What this can't stop", and stop. Change nothing.
 3. Otherwise, show the user the list of changes you would make, grouped by finding, in plain language. **Ask before changing anything**, unless the user already said to just do it. Even then, always ask before touching a secret file itself, and remind them that rotating or moving secrets is theirs to do.
 4. **Block agent reads**, per tool. Only these mechanisms are documented; don't invent others.
 
@@ -87,9 +87,12 @@ Words used below:
    extends = ":workspace"
 
    [permissions.project-edit.filesystem.":workspace_roots"]
-   "**/*.env" = "deny"
    "**/.env" = "deny"
+   "**/.env.*" = "deny"
+   "**/*.env" = "deny"
    ```
+
+   The script reads this file too (or `$CODEX_HOME/config.toml`), so after the user adds it a re-run shows whether every env file is covered.
 
    Warn that if `sandbox_mode` appears in any loaded config file, Codex uses that older setting instead of `default_permissions`. To keep variables whose names contain `KEY`, `SECRET` or `TOKEN` out of commands Codex runs, add `ignore_default_excludes = false` under `[shell_environment_policy]`. Docs: https://learn.chatgpt.com/docs/permissions, https://learn.chatgpt.com/docs/config-file/config-advanced
 
@@ -129,7 +132,7 @@ Say this to the user; don't overstate what the rules do.
 - **Deny and ignore rules are guardrails, not a sandbox.** They stop an agent's own file tools and the commands it usually writes. An agent with a general shell can still find other ways: a Python or Node script that opens the file, `grep -r` over the folder, `sh -c 'env'`, a full path to the program. Claude Code's docs say so for Read and Bash rules; Cursor's say the terminal and MCP tools aren't covered; Copilot's say content exclusion is not a security boundary.
 - **Secrets already in the shell environment** reach every command the agent runs unless the tool strips them (Claude Code's `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, Codex's `shell_environment_policy`).
 - **What holds**: run the agent where production credentials don't exist (a container, VM or the tool's OS-level sandbox, such as Claude Code's `sandbox` settings with `filesystem.denyRead`), and give it only a task-scoped, short-lived token.
-- The script reads the project only, not user-level or managed settings, and it does not scan source code for hard-coded secrets.
+- The script reads the project, plus the user's `~/.codex/config.toml` for Codex. It does not read other user-level or managed settings (such as `~/.claude/settings.json`), and it does not scan source code for hard-coded secrets.
 
 ## Rules
 
