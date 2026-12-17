@@ -68,10 +68,10 @@ Do not change the project's files in this mode, except the `issues/` folder.
 
 1. **Pick the label** and say which in one line. Something broken -> `bug`. Something new -> `feature`. "I want to try / see if / measure / compare", or making something faster or cheaper where the result has to be measured -> `research`. Work that needs more than about a day, or several separate parts -> `epic`.
 2. **Read the project** for what this touches, and cite `file:line`.
-3. **Ask, don't assume.** Numbered questions, at most five per round, most important first, each with your best guess so the user can just say "yes". Ask only what the project can't tell you. Repeat until nothing important is open.
-4. **Show the draft and ask "OK to file this?"** File it only after a yes. No open questions go into an issue.
+3. **Ask only what is the user's to decide.** Taste, legal and money questions the project can't answer: numbered, at most five per round, most important first, each with your recommendation so the user can just say "yes". Decide the rest yourself from the project and note it in the issue. Repeat until nothing important is open.
+4. **File it.** No open questions go into an issue.
 5. For `research`, add its row to the research index (state `open`).
-6. **Stop.** Give the number and say: start a fresh session and run `/issues-first pick-up <number>`. Do not start the work in this session.
+6. **Hand it to a fresh subagent.** Give the number, then start a subagent with only the issue number and the instruction to run **Pick up**, so a fresh context checks the plan before building. Don't pass your own notes. Where no subagent tool exists, tell the user to start a fresh session and run `/issues-first pick-up <number>`.
 
 ### Bug
 
@@ -162,7 +162,7 @@ You did not write this issue. Treat it as a plan to check, not an order.
 
 1. Read the issue and its comments in full, and the epic it is part of, if any.
 2. **Check it before working.** Is "What exists today" or "Cause" still true in the code? Is any step unclear, any awkward case missing, any "Done when" uncheckable, any part contradicting "Not in scope"? For a bug, reproduce it yourself. For research, re-check "Before this" for runs added since.
-3. If something does not hold up, stop. Comment on the issue with what you found and the questions it raises, and tell the user. Do not fill a gap with your own guess. Small slips (a moved line number) don't stop the work: note them and carry on.
+3. If something does not hold up, stop building. Comment on the issue with what you found and the questions it raises, and report it to whoever started you. Do not fill a gap with your own guess. Small slips (a moved line number) don't stop the work: note them and carry on.
 4. If it holds up, comment that it checked out, then work in its own branch and pull request that names the issue. For `bug` and `feature`, write the "Done when" checks first and confirm they fail, then build until they pass. For `research`, follow **Log a research run** for every run.
 
 ## Log a research run
@@ -195,8 +195,8 @@ whether this change needs no issue. Never type `no-issue:` for them.
 
 - No work without an issue, and no issue without a label.
 - Check before writing a new issue: the research index for experiments, a label-and-title search for the rest. Never read every issue.
-- Never do the work in the same session that wrote the issue.
+- The agent that wrote an issue doesn't build it; a fresh subagent (or fresh session) does.
 - Never say "done" without running the "Done when" checks.
 - Never run an experiment without a question, a budget and a "success looks like".
 - Every research run gets logged, including the ones that failed.
-- Keep the user in charge. You bring evidence and questions; they decide.
+- The user decides taste, legal and money questions; bring each with a recommendation and evidence. Drive everything else to done yourself.
