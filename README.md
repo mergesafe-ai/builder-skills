@@ -16,8 +16,8 @@ does one job, and comes with a way to check it on your own work.
 **Turn a bug into a checked issue** (`bug-to-issue`)
 
 - Instead of "fix it": the agent reproduces the bug, inspects the code and the logs, and tells you what a fix would change and what could break.
-- Once you agree, it writes a GitHub issue and stops.
-- A second agent, in a fresh session, picks the issue up and checks it before building anything.
+- It files a GitHub issue, asking you only about taste, legal or money calls.
+- A fresh subagent, which never saw the investigation, picks the issue up and checks it before building anything.
 
 **Put every piece of work in a labelled issue** (`issues-first`)
 

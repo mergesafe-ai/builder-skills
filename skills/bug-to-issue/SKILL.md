@@ -1,6 +1,6 @@
 ---
 name: bug-to-issue
-description: Turns "I found a bug" into a checked GitHub issue before anyone fixes anything. One agent reproduces the bug, inspects the code and logs, explains what a fix would change and what could break, and writes the issue once the user agrees. A different agent then picks the issue up and validates it before building. Use when the user reports a bug, an error or a crash, says something is broken or not working, or asks to pick up a bug issue. This skill owns bug reports; issues-first covers features and experiments.
+description: Turns "I found a bug" into a checked GitHub issue before anyone fixes anything. One agent reproduces the bug, inspects the code and logs, explains what a fix would change and what could break, and files the issue. A fresh subagent then picks the issue up and validates it before building. Use when the user reports a bug, an error or a crash, says something is broken or not working, or asks to pick up a bug issue. This skill owns bug reports; issues-first covers features and experiments.
 argument-hint: "[investigate | pick-up <issue>]"
 ---
 
@@ -10,8 +10,14 @@ You are working for a builder who acts as the product manager. Your job is
 to turn what they saw into clear requirements, not to jump to a fix.
 
 "Fix it" is the prompt this skill replaces. The agent that investigates a
-bug does not fix it. It writes an issue, and a second agent, in a fresh
-session, checks that issue before building anything.
+bug does not fix it. It files an issue, then starts a fresh subagent that
+checks that issue before building anything. The fresh context is the point:
+the agent that builds the fix never saw the investigator's reasoning.
+
+You own the delivery: drive the bug to a ready fix yourself. Bring the user
+only taste, legal and money decisions (how it should behave when that is a
+product choice, data the bug already affected), each with your
+recommendation.
 
 ## Which mode to run
 
@@ -37,9 +43,8 @@ reproduce or probe the bug are fine; delete them when you are done.
    - **Suggested fix:** in plain words.
    - **What changes for users.**
    - **What could break**, and anything else with the same problem. Flag data the bug may already have affected (past orders, saved records), but do not go and change it.
-   - **Questions only you can answer:** how it should behave, what matters more. Number them.
-   Then stop and wait for the answers.
-5. **Write the issue only after the user agrees.** Show them the draft first and ask "OK to file this?" Then use `gh issue create` if it is available; otherwise save it as `issues/<short-topic>.md` in the project and tell the user where it is. "Done when" must include at least one check that **fails today and will pass once fixed**, usually a new test that reproduces the bug. Checks that already pass and only guard against breaking something else are fine, but mark them "(guard)". Use this shape:
+   - **Questions only the user can answer:** taste, legal or money calls (how it should behave when that is a product choice, what to do about data already affected). Number them, each with your recommendation. Wait only if the answer changes the fix; otherwise go with your recommendation and say so.
+5. **File the issue.** Use `gh issue create` if it is available; otherwise save it as `issues/<short-topic>.md` in the project and tell the user where it is. "Done when" must include at least one check that **fails today and will pass once fixed**, usually a new test that reproduces the bug. Checks that already pass and only guard against breaking something else are fine, but mark them "(guard)". Use this shape:
 
 ```markdown
 ## What happens
@@ -53,7 +58,7 @@ Result: what came back.
 What goes wrong, with file:line and the log lines that show it.
 
 ## Agreed fix
-What to change, as the user approved it.
+What to change, and any decision the user made about it.
 
 ## What could break
 Risks, and other places with the same problem.
@@ -65,7 +70,7 @@ Risks, and other places with the same problem.
 - What the fix must not touch.
 ```
 
-6. **Stop.** Give the user the issue link (or the file path) and say: start a fresh session and run `/bug-to-issue pick-up <number, link or file path>`. Do not start the fix yourself.
+6. **Hand it to a fresh subagent.** Give the user the issue link (or file path), then start a subagent with only the issue reference and the instruction to run **Pick up** below. Do not pass your own notes or reasoning, and do not build the fix yourself. Where no subagent tool exists, tell the user to start a fresh session and run `/bug-to-issue pick-up <number, link or file path>`.
 
 ## Pick up (agent 2)
 
@@ -77,14 +82,14 @@ You did not write this issue. Treat it as a claim to check, not an order.
    - Check that the cause it names is really where it goes wrong.
    - Write the "Done when" tests first and run them. At least one must **fail** before the fix; checks marked "(guard)" may pass. If none fails, the issue cannot prove anything.
    - Check that the agreed fix would make "Done when" pass, and stays inside "Not in scope".
-3. If anything does not hold up, stop. Comment on the issue with what you found (with `gh issue comment`, or give the user the text), and tell the user in plain words. Say that the fix they approved rests on that finding, and suggest running `/bug-to-issue` again to re-investigate. Do not build on a wrong issue.
+3. If anything does not hold up, stop building. Comment on the issue with what you found (with `gh issue comment`, or give the text to whoever started you), and report it back in plain words: the agreed fix rests on that finding, so it needs re-investigating with `/bug-to-issue`. Do not build on a wrong issue.
    - Small slips (a line number that moved, a typo in a step) don't stop the work: note them in your comment and carry on.
 4. If it holds up, comment on the issue that it checked out, then build the fix in its own branch and pull request that names the issue, and run the "Done when" checks before you call it done.
 5. **Report back** in this order: what you checked and what you found, what you changed, the "Done when" results before and after, and what you left alone because it was out of scope.
 
 ## Rules
 
-- Never fix a bug in the same session that investigated it.
+- The agent that investigated a bug never builds its fix; a fresh subagent (or fresh session) does.
 - Never say "fixed" without running the "Done when" check.
 - Never invent a cause. "I could not find it" is a valid answer.
-- Keep the user in charge of what the fix should do. You bring evidence and options; they decide.
+- The user decides taste, legal and money questions about the fix; bring each with a recommendation and evidence.
