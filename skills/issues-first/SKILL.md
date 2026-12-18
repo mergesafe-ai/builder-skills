@@ -1,6 +1,6 @@
 ---
 name: issues-first
-description: Files work as a labelled GitHub issue before code changes, and keeps a research log so nobody pays twice for an experiment that already failed. Load it before the first run of any experiment: when the user says try, test, see if, measure, compare, benchmark or pick the better of something, and also when you decide on your own to time, compare or benchmark options (caching, models, prompts, build or config changes) to find out what works, faster or cheaper. Also use for a new feature, a big multi-part goal, or to pick up, log to or close an issue. Bug reports go to bug-to-issue.
+description: Files work as a labelled GitHub issue before code changes, and keeps a research log so nobody pays twice for an experiment that already failed. Load it before you change anything to make it faster or cheaper ("make it faster", "too slow", "costs too much", "bring the cost down", "speed up the build"): that is an experiment whose result has to be measured, even when nobody says "test". Also load it before the first run of any experiment: when the user says try, test, see if, measure, compare, benchmark or pick the better of something, and when you decide on your own to time, compare or benchmark options (caching, models, prompts, build or config changes). Also use for a new feature, a big multi-part goal, or to pick up, log to or close an issue. Bug reports go to bug-to-issue.
 argument-hint: "[new | pick-up <issue> | log <issue> | close <issue>]"
 ---
 
