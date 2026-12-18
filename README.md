@@ -109,9 +109,9 @@ mkdir -p ~/.claude/skills
 cp -r builder-skills/skills/issues-first ~/.claude/skills/issues-first
 ```
 
-1. Start a new Claude Code session so the skill loads. Describe a bug, a feature, something you want to try, or a big goal, and type `/issues-first`. The agent searches what exists, asks you questions, shows the draft and files the issue once you say OK.
-2. Type `/clear` (or open a new session).
-3. Type `/issues-first pick-up <issue number>`. The new agent checks the issue, then does the work. For an experiment it logs every run and its cost as it goes.
+1. Start a new Claude Code session so the skill loads. Describe a bug, a feature, something you want to try, or a big goal, and type `/issues-first`. The agent searches what exists, asks you only what is yours to decide (taste, legal, money), files the issue, and hands it to a fresh subagent to pick up.
+2. The subagent checks the issue, then does the work. For an experiment it logs every run and its cost as it goes.
+3. To pick up an issue yourself (or where your agent has no subagents), start a fresh session and type `/issues-first pick-up <issue number>`.
 4. `/issues-first close <issue number>` closes it once the checks pass, or once an experiment has a verdict.
 
 No GitHub? The skill keeps the issues as files in an `issues/` folder instead.
